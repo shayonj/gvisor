@@ -657,7 +657,7 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs
 			ReadOnly: c.root.Readonly,
 			GetFilesystemOptions: vfs.GetFilesystemOptions{
 				InternalMount: true,
-				Data:          fmt.Sprintf("ifd=%d", ioFD),
+				Data:          erofsMountData(ioFD, nil),
 				InternalData: erofs.InternalFilesystemOptions{
 					UniqueID: checkpoint.ResourceID{
 						ContainerName: c.containerName,
@@ -973,6 +973,10 @@ type mountInfo struct {
 	hint           *sentryapi.MountHint
 	goferMountConf specutils.GoferMountConf
 	filestoreFD    *fd.FD
+
+	// erofsBackingFDs are the FDs of the backing files of the extra devices of
+	// an EROFS image, in device table order.
+	erofsBackingFDs []*fd.FD
 }
 
 func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, error) {
@@ -1009,6 +1013,15 @@ func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, erro
 			}
 			if info.goferMountConf.ShouldUseLisafs() || info.goferMountConf.ShouldUseErofs() {
 				info.goferFD = c.goferFDs.removeAsFD()
+			}
+			if info.goferMountConf.ShouldUseErofs() {
+				// An older runsc states no count and sends no backing files.
+				if backingFiles, _ := specutils.SplitErofsDeviceOptions(info.mount.Options); len(backingFiles) != info.goferMountConf.ErofsBackingFileCount {
+					return nil, fmt.Errorf("EROFS mount %q (dest: %q) has %d device= options, but runsc passed %d backing files", info.mount.Source, info.mount.Destination, len(backingFiles), info.goferMountConf.ErofsBackingFileCount)
+				}
+			}
+			for range info.goferMountConf.ErofsBackingFileCount {
+				info.erofsBackingFDs = append(info.erofsBackingFDs, c.goferFDs.removeAsFD())
 			}
 			if info.goferMountConf.IsFilestorePresent() {
 				info.filestoreFD = c.goferFilestoreFDs.removeAsFD()
@@ -1268,12 +1281,20 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		if m.goferFD == nil {
 			return "", nil, fmt.Errorf("EROFS mount requires an image file FD")
 		}
-		data = []string{fmt.Sprintf("ifd=%d", m.goferFD.Release())}
+		// Pass device= options as backing file FDs, not as VFS mount options.
+		_, mopts = specutils.SplitErofsDeviceOptions(mopts)
+		backingFDs := make([]int, 0, len(m.erofsBackingFDs))
+		for _, backingFD := range m.erofsBackingFDs {
+			backingFDs = append(backingFDs, backingFD.Release())
+		}
+		data = []string{erofsMountData(m.goferFD.Release(), backingFDs)}
+		key := checkpoint.ResourceID{
+			ContainerName: containerName,
+			Path:          m.mount.Destination,
+		}
 		internalData = erofs.InternalFilesystemOptions{
-			UniqueID: checkpoint.ResourceID{
-				ContainerName: containerName,
-				Path:          m.mount.Destination,
-			},
+			UniqueID:             key,
+			BackingFileUniqueIDs: erofsBackingFileUniqueIDs(key, len(backingFDs)),
 		}
 
 	default:
@@ -1289,6 +1310,32 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 	}
 
 	return fsName, opts, nil
+}
+
+// erofsBackingFileUniqueIDs returns the unique IDs of the backing files of the
+// n extra devices of the EROFS mount with unique ID key. Their paths don't
+// start with '/', so they can't name a mount.
+func erofsBackingFileUniqueIDs(key checkpoint.ResourceID, n int) []checkpoint.ResourceID {
+	ids := make([]checkpoint.ResourceID, 0, n)
+	for k := range n {
+		ids = append(ids, checkpoint.ResourceID{ContainerName: key.ContainerName, Path: fmt.Sprintf("erofs-backing-file:%d:%s", k+1, key.Path)})
+	}
+	return ids
+}
+
+// erofsMountData returns the EROFS mount options for an image with host FD
+// imageFD, whose extra devices have backing files with host FDs backingFDs, in
+// device table order.
+func erofsMountData(imageFD int, backingFDs []int) string {
+	data := fmt.Sprintf("ifd=%d", imageFD)
+	if len(backingFDs) != 0 {
+		fds := make([]string, 0, len(backingFDs))
+		for _, fd := range backingFDs {
+			fds = append(fds, strconv.Itoa(fd))
+		}
+		data += ",backingfds=" + strings.Join(fds, ":")
+	}
+	return data
 }
 
 // ParseMountOptions converts specs.Mount.Options to vfs.MountOptions.
@@ -1962,6 +2009,9 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 		key := checkpoint.ResourceID{ContainerName: c.containerName, Path: submount.mount.Destination}
 		if submount.goferFD != nil {
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
+		}
+		for k, id := range erofsBackingFileUniqueIDs(key, len(submount.erofsBackingFDs)) {
+			restoreMnts.fdmap[id] = submount.erofsBackingFDs[k].Release()
 		}
 		if submount.filestoreFD != nil {
 			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore)

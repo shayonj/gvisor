@@ -335,6 +335,14 @@ func fixSpec(spec *specs.Spec, bundleDir string, conf *config.Config) error {
 		if m.Source != "" {
 			m.Source = absPath(bundleDir, m.Source)
 		}
+		if IsErofsMount(*m) {
+			if backingFiles, rest := SplitErofsDeviceOptions(m.Options); len(backingFiles) != 0 {
+				for _, path := range backingFiles {
+					rest = append(rest, erofsDeviceOption+absPath(bundleDir, path))
+				}
+				m.Options = rest
+			}
+		}
 	}
 
 	if containerName := containerNameNoRemap(spec); len(containerName) > 0 {
@@ -650,6 +658,46 @@ func IsGoferMount(m specs.Mount) bool {
 // IsErofsMount returns true if the given mount can be mounted as EROFS.
 func IsErofsMount(m specs.Mount) bool {
 	return m.Type == "erofs"
+}
+
+// erofsDeviceOption is the prefix of the Linux EROFS mount option that names
+// the backing file of an extra device.
+const erofsDeviceOption = "device="
+
+// SplitErofsDeviceOptions returns the backing files of the extra devices that
+// "device=" options name in options, in device table order, and the other
+// options.
+func SplitErofsDeviceOptions(options []string) (backingFiles, rest []string) {
+	for _, o := range options {
+		if path, ok := strings.CutPrefix(o, erofsDeviceOption); ok {
+			backingFiles = append(backingFiles, path)
+		} else {
+			rest = append(rest, o)
+		}
+	}
+	return backingFiles, rest
+}
+
+// OpenErofsFiles opens the EROFS image at source, followed by the backing files
+// of its extra devices in device table order. Unlike Linux, whose device=
+// option usually names a block device, the backing files must be regular
+// files. On failure, it closes the files that it opened.
+func OpenErofsFiles(source string, backingFiles []string) ([]*os.File, error) {
+	files := make([]*os.File, 0, 1+len(backingFiles))
+	for k, path := range append([]string{source}, backingFiles...) {
+		f, err := OpenRegularFile(path)
+		if err != nil {
+			for _, f := range files {
+				f.Close()
+			}
+			if k == 0 {
+				return nil, fmt.Errorf("opening EROFS image %q: %v", path, err)
+			}
+			return nil, fmt.Errorf("opening backing file %q of EROFS extra device %d: %v", path, k, err)
+		}
+		files = append(files, f)
+	}
+	return files, nil
 }
 
 // OpenRegularFile opens the regular file at path for reading. It checks the

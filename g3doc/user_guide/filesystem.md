@@ -282,6 +282,34 @@ You can specify EROFS using 2 methods:
 runsc --root=/path/to/rootdir debug --mount erofs:{source}:{destination}
 ```
 
+If the image keeps file data on extra devices, such as an image that
+`mkfs.erofs` merged from other EROFS images, give the backing file of each
+extra device in device table order, as with Linux's `device=` mount option.
+Backing files must be regular files, not block devices. In the container spec,
+add one `device=` option for each extra device:
+
+```json
+    "mounts": [
+    ...
+        {
+            "destination": "/foo",
+            "type": "erofs",
+            "source": "/tmp/foo.erofs",
+            "options": ["device=/tmp/layer0.erofs", "device=/tmp/layer1.erofs"]
+        },
+    ...
+    ]
+```
+
+With `runsc debug --mount`, add the backing files after the destination, as in
+`erofs:{source}:{destination}:{backing-file}:{backing-file}`. Without backing
+files, gVisor reads each extra device from the image file at its unified
+address, as Linux does without `device=` options, which suits images that
+`nydus-image export --block` writes. Unlike Linux, it then refuses a device
+with blocks that has no unified address or runs past the end of the image file,
+and fails reads of chunks past the end of their device. The rootfs annotations
+don't take backing files.
+
 [Production guide]: production.md
 
 ## Custom Gofer Extensions

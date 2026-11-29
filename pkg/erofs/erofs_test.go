@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -96,7 +97,8 @@ func TestInlineInodeStraddlingBlockBoundary(t *testing.T) {
 	if _, err := f.Write(img); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	image, err := OpenImage(f) // takes ownership of f
+	// OpenImage takes ownership of f.
+	image, err := OpenImage(f, nil)
 	if err != nil {
 		t.Fatalf("OpenImage: %v", err)
 	}
@@ -106,7 +108,7 @@ func TestInlineInodeStraddlingBlockBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inode(%d): %v", nid, err)
 	}
-	got, err := image.BytesAt(inode.idataOff, inode.size)
+	got, err := image.FileBytesAt(0, inode.idataOff, inode.size)
 	if err != nil {
 		t.Fatalf("BytesAt: %v", err)
 	}
@@ -156,7 +158,7 @@ func chunkImage(t *testing.T, format uint16, extended bool, size uint64, blocks 
 		idxs = append(idxs, ChunkIndex{DeviceID: 0xffff, StartBlkLo: block})
 	}
 	// OpenImage takes ownership of the file.
-	image, err := OpenImage(tempFile(t, chunkImageData(format, extended, size, idxs)))
+	image, err := OpenImage(tempFile(t, chunkImageData(format, extended, size, idxs)), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,12 +181,12 @@ func TestMapChunks(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					first := Extent{Off: 0, Length: 2 * chunk, ImageOff: 4 * page, Mapped: true}
-					second := Extent{Off: chunk, Length: chunk, ImageOff: (4 + uint64(blocksPerChunk)) * page, Mapped: true}
+					first := Extent{Off: 0, Length: 2 * chunk, FileOff: 4 * page, Mapped: true}
+					second := Extent{Off: chunk, Length: chunk, FileOff: (4 + uint64(blocksPerChunk)) * page, Mapped: true}
 					hole := Extent{Off: 2 * chunk, Length: 2 * chunk}
 					lastHole := Extent{Off: 3 * chunk, Length: chunk}
-					fifth := Extent{Off: 4 * chunk, Length: chunk, ImageOff: 12 * page, Mapped: true}
-					tail := Extent{Off: 5 * chunk, Length: page, ImageOff: 4 * page, Mapped: true}
+					fifth := Extent{Off: 4 * chunk, Length: chunk, FileOff: 12 * page, Mapped: true}
+					tail := Extent{Off: 5 * chunk, Length: page, FileOff: 4 * page, Mapped: true}
 					for _, tc := range []struct {
 						off  uint64
 						want Extent
@@ -224,7 +226,7 @@ func TestHoleAfterLastBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	// MapBlocks would fail the range check, so check the merge itself.
-	e, err := inode.mapChunks(0)
+	e, _, err := inode.mapChunks(0)
 	if err != nil || e.Length != page {
 		t.Errorf("mapChunks(0) = %+v, %v, want an extent of length %d", e, err, page)
 	}
@@ -279,7 +281,7 @@ func TestBlockSizeBits(t *testing.T) {
 			t.Fatalf("Write: %v", err)
 		}
 		// OpenImage takes ownership of f on success.
-		image, err := OpenImage(f)
+		image, err := OpenImage(f, nil)
 		if err != nil {
 			f.Close()
 			return err
@@ -335,8 +337,8 @@ func tempFile(t testing.TB, data []byte) *os.File {
 	return f
 }
 
-// TestDeviceTable maps chunks of images whose devices are in the image file at
-// their unified addresses.
+// TestDeviceTable maps chunks of images with extra devices, which are in
+// backing files or in the image file at their unified addresses.
 func TestDeviceTable(t *testing.T) {
 	page := uint64(hostarch.PageSize)
 	for _, tc := range []struct {
@@ -349,9 +351,14 @@ func TestDeviceTable(t *testing.T) {
 		slot *DeviceSlot
 		// slotOff, if set, replaces the device table's slot offset.
 		slotOff uint16
-		refused bool
-		want    []Extent
-		mapErr  error
+		// ino, if set, replaces the root inode.
+		ino *InodeCompact
+		// backingFilePages, if set, gives the sizes in pages of the backing
+		// files.
+		backingFilePages []int
+		refused          bool
+		want             []Extent
+		mapErr           error
 	}{
 		{
 			// The chunk with device ID 0 at block 19 lies in device 1's
@@ -363,9 +370,24 @@ func TestDeviceTable(t *testing.T) {
 			size:    3 * page,
 			idxs:    []ChunkIndex{{DeviceID: 0, StartBlkLo: 16 + 3}, {DeviceID: 2, StartBlkLo: 0}, {DeviceID: 2, StartBlkLo: 1}},
 			want: []Extent{
-				{Off: 0, Length: page, ImageOff: 19 * page, Mapped: true},
-				{Off: page, Length: 2 * page, ImageOff: 20 * page, Mapped: true},
+				{Off: 0, Length: page, FileOff: 19 * page, Mapped: true},
+				{Off: page, Length: 2 * page, FileOff: 20 * page, Mapped: true},
 			},
+		},
+		{
+			name:    "block map",
+			devices: 2,
+			size:    2 * page,
+			idxs:    []ChunkIndex{{StartBlkLo: 17}, {StartBlkLo: 18}},
+			want:    []Extent{{Off: 0, Length: 2 * page, FileOff: 17 * page, Mapped: true}},
+		},
+		{
+			name:    "two-block chunks",
+			devices: 2,
+			format:  ChunkFormatIndexes | 1,
+			size:    4 * page,
+			idxs:    []ChunkIndex{{DeviceID: 1, StartBlkLo: 0}, {DeviceID: 1, StartBlkLo: 2}},
+			want:    []Extent{{Off: 0, Length: 4 * page, FileOff: 16 * page, Mapped: true}},
 		},
 		{
 			// Device IDs are masked to the bits that hold the device count,
@@ -377,7 +399,7 @@ func TestDeviceTable(t *testing.T) {
 			size:    4 * page,
 			idxs:    []ChunkIndex{{DeviceID: 2, StartBlkLo: 0}, {DeviceID: 6, StartBlkLo: 1}, {DeviceID: 1, StartBlkLo: NullAddr}, {DeviceID: 2, StartBlkLo: NullAddr}},
 			want: []Extent{
-				{Off: 0, Length: 2 * page, ImageOff: 20 * page, Mapped: true},
+				{Off: 0, Length: 2 * page, FileOff: 20 * page, Mapped: true},
 				{Off: 2 * page, Length: 2 * page},
 			},
 		},
@@ -395,7 +417,7 @@ func TestDeviceTable(t *testing.T) {
 			format:  ChunkFormatIndexes,
 			size:    2 * page,
 			idxs:    []ChunkIndex{{DeviceID: 1, StartBlkLo: 2}, {DeviceID: 1, StartBlkLo: 3}},
-			want:    []Extent{{Off: 0, Length: 2 * page, ImageOff: 18 * page, Mapped: true}},
+			want:    []Extent{{Off: 0, Length: 2 * page, FileOff: 18 * page, Mapped: true}},
 		},
 		{
 			// The file ends inside the two-block chunk, so only the chunk's
@@ -405,7 +427,7 @@ func TestDeviceTable(t *testing.T) {
 			format:  ChunkFormatIndexes | 1,
 			size:    page,
 			idxs:    []ChunkIndex{{DeviceID: 1, StartBlkLo: 3}},
-			want:    []Extent{{Off: 0, Length: page, ImageOff: 19 * page, Mapped: true}},
+			want:    []Extent{{Off: 0, Length: page, FileOff: 19 * page, Mapped: true}},
 		},
 		{
 			// The two-block chunk starts at device 1's last block, so its
@@ -416,6 +438,124 @@ func TestDeviceTable(t *testing.T) {
 			size:    2 * page,
 			idxs:    []ChunkIndex{{DeviceID: 1, StartBlkLo: 3}},
 			mapErr:  linuxerr.EIO,
+		},
+		{
+			// With backing files, chunks map to the backing files, and
+			// chunks with device ID 0 at unified addresses map to the device
+			// whose range holds them. Chunks merge only when they are
+			// contiguous on one device ID.
+			name:             "backing files",
+			devices:          2,
+			format:           ChunkFormatIndexes,
+			size:             7 * page,
+			backingFilePages: []int{4, 4},
+			idxs: []ChunkIndex{
+				{DeviceID: 1, StartBlkLo: 0},
+				{DeviceID: 1, StartBlkLo: 1},
+				{DeviceID: 2, StartBlkLo: 2},
+				{DeviceID: 2, StartBlkLo: 3},
+				{DeviceID: 0, StartBlkLo: 3},
+				{DeviceID: 6, StartBlkLo: 0},
+				{DeviceID: 0, StartBlkLo: 16 + 4 + 1},
+			},
+			want: []Extent{
+				{Off: 0, Length: 2 * page, FileIndex: 1, FileOff: 0, Mapped: true},
+				{Off: 2 * page, Length: 2 * page, FileIndex: 2, FileOff: 2 * page, Mapped: true},
+				{Off: 4 * page, Length: page, FileIndex: 0, FileOff: 3 * page, Mapped: true},
+				{Off: 5 * page, Length: page, FileIndex: 2, FileOff: 0, Mapped: true},
+				{Off: 6 * page, Length: page, FileIndex: 2, FileOff: page, Mapped: true},
+			},
+		},
+		{
+			// A run of two-block chunks at unified blocks [19, 23) starts in
+			// device 1's range and ends in device 2's. Each extent starts at
+			// the block of the offset it maps and ends where that block's
+			// range ends, so device 1's backing file, which is longer than
+			// its table entry, is never read past it.
+			name:             "unified run across devices",
+			devices:          2,
+			format:           ChunkFormatIndexes | 1,
+			size:             4 * page,
+			backingFilePages: []int{6, 4},
+			idxs:             []ChunkIndex{{StartBlkLo: 16 + 3}, {StartBlkLo: 16 + 5}},
+			want: []Extent{
+				{Off: 0, Length: page, FileIndex: 1, FileOff: 3 * page, Mapped: true},
+				{Off: page, Length: 3 * page, FileIndex: 2, FileOff: 0, Mapped: true},
+				{Off: 2 * page, Length: 2 * page, FileIndex: 2, FileOff: page, Mapped: true},
+			},
+		},
+		{
+			name:             "image run into a unified range",
+			devices:          1,
+			format:           ChunkFormatIndexes,
+			size:             4 * page,
+			backingFilePages: []int{4},
+			idxs:             []ChunkIndex{{StartBlkLo: 14}, {StartBlkLo: 15}, {StartBlkLo: 16}, {StartBlkLo: 17}},
+			want: []Extent{
+				{Off: 0, Length: 2 * page, FileIndex: 0, FileOff: 14 * page, Mapped: true},
+				{Off: 2 * page, Length: 2 * page, FileIndex: 1, FileOff: 0, Mapped: true},
+			},
+		},
+		{
+			// Like Linux, a flat layout maps the block of the offset.
+			name:             "flat layout across devices",
+			devices:          2,
+			ino:              &InodeCompact{Format: InodeDataLayoutFlatPlain << InodeDataLayoutBit, Size: uint32(4 * page), RawBlockAddr: 16 + 2},
+			backingFilePages: []int{4, 4},
+			want: []Extent{
+				{Off: 0, Length: 2 * page, FileIndex: 1, FileOff: 2 * page, Mapped: true},
+				{Off: page, Length: page, FileIndex: 1, FileOff: 3 * page, Mapped: true},
+				{Off: 2 * page, Length: 2 * page, FileIndex: 2, FileOff: 0, Mapped: true},
+			},
+		},
+		{
+			name:             "no unified address with backing files",
+			devices:          1,
+			format:           ChunkFormatIndexes,
+			size:             page,
+			slot:             &DeviceSlot{BlocksLo: 4},
+			backingFilePages: []int{4},
+			idxs:             []ChunkIndex{{StartBlkLo: 2}},
+			want:             []Extent{{Off: 0, Length: page, FileIndex: 0, FileOff: 2 * page, Mapped: true}},
+		},
+		{
+			// erofs-utils 1.4 writes an empty blob and a device without a
+			// unified address for a tree without file data.
+			name:             "empty backing file",
+			devices:          1,
+			format:           ChunkFormatIndexes,
+			size:             page,
+			slot:             &DeviceSlot{},
+			backingFilePages: []int{0},
+			idxs:             []ChunkIndex{{StartBlkLo: 2}},
+			want:             []Extent{{Off: 0, Length: page, FileOff: 2 * page, Mapped: true}},
+		},
+		{
+			// erofs-utils 1.4's mkfs.erofs --blobdev writes a device without
+			// blocks even when its backing file holds data.
+			name:             "device without blocks with a backing file",
+			devices:          1,
+			format:           ChunkFormatIndexes,
+			size:             page,
+			slot:             &DeviceSlot{},
+			backingFilePages: []int{4},
+			idxs:             []ChunkIndex{{DeviceID: 1, StartBlkLo: 0}},
+			want:             []Extent{{Off: 0, Length: page, FileIndex: 1, FileOff: 0, Mapped: true}},
+		},
+		{
+			// Like Linux, a short backing file mounts.
+			name:             "short backing file",
+			devices:          1,
+			format:           ChunkFormatIndexes,
+			size:             page,
+			backingFilePages: []int{2},
+			idxs:             []ChunkIndex{{DeviceID: 1, StartBlkLo: 2}},
+			mapErr:           linuxerr.EUCLEAN,
+		},
+		{
+			name:             "backing files without devices",
+			backingFilePages: []int{4},
+			refused:          true,
 		},
 		{
 			name:    "slots past image file",
@@ -458,13 +598,25 @@ func TestDeviceTable(t *testing.T) {
 				sb.DevTableSlotOff = tc.slotOff
 				sb.MarshalUnsafe(data[SuperBlockOffset:])
 			}
+			if tc.ino != nil {
+				tc.ino.Mode = 0x81a4
+				tc.ino.Nlink = 1
+				tc.ino.MarshalUnsafe(data[127<<InodeSlotBits:])
+			}
+			var backingFiles []*os.File
+			for _, pages := range tc.backingFilePages {
+				backingFiles = append(backingFiles, tempFile(t, make([]byte, pages*int(page))))
+			}
 			f := tempFile(t, data)
-			image, err := OpenImage(f)
+			image, err := OpenImage(f, backingFiles)
 			if (err != nil) != tc.refused {
 				t.Fatalf("OpenImage: %v, want refused %t", err, tc.refused)
 			}
 			if err != nil {
 				f.Close()
+				for _, b := range backingFiles {
+					b.Close()
+				}
 				return
 			}
 			defer image.Close()
@@ -486,11 +638,67 @@ func TestDeviceTable(t *testing.T) {
 				return
 			}
 			for _, want := range tc.want {
-				got, err := inode.MapBlocks(want.Off)
-				if err != nil || got != want {
-					t.Fatalf("MapBlocks(%d) = %+v, %v, want %+v", want.Off, got, err, want)
+				if got, err := inode.MapBlocks(want.Off); err != nil || got != want {
+					t.Errorf("MapBlocks(%d) = %+v, %v, want %+v", want.Off, got, err, want)
 				}
 			}
 		})
+	}
+}
+
+// TestDirectoryInBackingFile looks up names in a directory whose two blocks are
+// at unified addresses in two devices' ranges, the second at the start of its
+// backing file, and reads a symlink whose block is in a backing file too.
+func TestDirectoryInBackingFile(t *testing.T) {
+	page := int(hostarch.PageSize)
+	// Leave the devices' data only in their backing files.
+	data := deviceTableImageData(2, 0, 0, nil)[:16*page]
+	dir := InodeCompact{Format: InodeDataLayoutFlatPlain << InodeDataLayoutBit, Mode: 0x41ed, Nlink: 2, Size: uint32(2 * page), RawBlockAddr: 16 + 3}
+	dir.MarshalUnsafe(data[127<<InodeSlotBits:])
+	link := InodeCompact{Format: InodeDataLayoutFlatPlain << InodeDataLayoutBit, Mode: 0xa1ff, Nlink: 1, Size: uint32(len("target")), RawBlockAddr: 20 + 1}
+	link.MarshalUnsafe(data[126<<InodeSlotBits:])
+	backingFiles := [][]byte{make([]byte, 4*page), make([]byte, 4*page)}
+	for _, block := range []struct {
+		b     []byte
+		names []string
+	}{
+		{b: backingFiles[0][3*page:], names: []string{".", "..", "a"}},
+		{b: backingFiles[1], names: []string{"link", "z"}},
+	} {
+		nameOff := len(block.names) * DirentSize
+		for k, name := range block.names {
+			d := Dirent{NidLow: 126, NameOff: uint16(nameOff)}
+			d.MarshalUnsafe(block.b[k*DirentSize:])
+			nameOff += copy(block.b[nameOff:], name)
+		}
+	}
+	copy(backingFiles[1][page:], "target")
+	image, err := OpenImage(tempFile(t, data), []*os.File{tempFile(t, backingFiles[0]), tempFile(t, backingFiles[1])})
+	if err != nil {
+		t.Fatalf("OpenImage: %v", err)
+	}
+	defer image.Close()
+	root, err := image.Inode(image.RootNid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "link", "z"} {
+		if nid, err := root.Lookup(name); err != nil || nid != 126 {
+			t.Errorf("Lookup(%s) = %d, %v, want 126", name, nid, err)
+		}
+	}
+	var names []string
+	if err := root.IterDirents(func(name string, _ uint8, _ uint64) error {
+		names = append(names, name)
+		return nil
+	}); err != nil || !slices.Equal(names, []string{".", "..", "a", "link", "z"}) {
+		t.Errorf("IterDirents() = %v, %v, want [. .. a link z]", names, err)
+	}
+	inode, err := image.Inode(126)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target, err := inode.Readlink(); err != nil || target != "target" {
+		t.Errorf("Readlink() = %q, %v, want %q", target, err, "target")
 	}
 }

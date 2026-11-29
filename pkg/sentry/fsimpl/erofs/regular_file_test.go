@@ -24,10 +24,12 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/erofs"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -57,22 +59,33 @@ func newTestImage(features uint32, file erofs.InodeCompact) []byte {
 	return data
 }
 
-// openTestFile mounts image and opens its file "file".
-func openTestFile(t *testing.T, image []byte) *regularFileFD {
+// tempFD returns a host FD of a file that holds data.
+func tempFD(t *testing.T, data []byte) int {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "image")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Write(image); err != nil {
+	if _, err := f.Write(data); err != nil {
 		f.Close()
 		t.Fatal(err)
 	}
-	imageFD, err := unix.Dup(int(f.Fd()))
+	fd, err := unix.Dup(int(f.Fd()))
 	f.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return fd
+}
+
+// openTestFile mounts image with extra devices and opens its file "file".
+func openTestFile(t *testing.T, image []byte, devices ...[]byte) *regularFileFD {
+	t.Helper()
+	var backingFDs []int
+	for _, d := range devices {
+		backingFDs = append(backingFDs, tempFD(t, d))
+	}
+	data := mountData(tempFD(t, image), backingFDs)
 	ctx := contexttest.Context(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	vfsObj := &vfs.VirtualFilesystem{}
@@ -80,7 +93,7 @@ func openTestFile(t *testing.T, image []byte) *regularFileFD {
 		t.Fatal(err)
 	}
 	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
-	mntns, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: fmt.Sprintf("ifd=%d", imageFD)}}, nil)
+	mntns, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: data}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +104,19 @@ func openTestFile(t *testing.T, image []byte) *regularFileFD {
 	}
 	t.Cleanup(func() { vfsfd.DecRef(ctx); rootVD.DecRef(ctx); mntns.DecRef(ctx); vfsObj.Release(ctx); mf.Destroy() })
 	return vfsfd.Impl().(*regularFileFD)
+}
+
+// mountData returns the mount options for an image and its extra devices.
+func mountData(imageFD int, backingFDs []int) string {
+	data := fmt.Sprintf("ifd=%d", imageFD)
+	for k, fd := range backingFDs {
+		sep := ":"
+		if k == 0 {
+			sep = ",backingfds="
+		}
+		data += fmt.Sprintf("%s%d", sep, fd)
+	}
+	return data
 }
 
 func TestReadSpansInlineTail(t *testing.T) {
@@ -373,6 +399,19 @@ func TestMountFailureClosesImageFD(t *testing.T) {
 		}
 	})
 
+	t.Run("BackingFileCountMismatch", func(t *testing.T) {
+		imageFD := tempFD(t, newDeviceTableImage(2, uint64(hostarch.PageSize), []erofs.ChunkIndex{{DeviceID: 1}}))
+		backingFD := tempFD(t, make([]byte, hostarch.PageSize))
+		if _, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: mountData(imageFD, []int{backingFD})}}, nil); err == nil {
+			t.Fatal("NewMountNamespace succeeded with too few devices, want error")
+		}
+		for _, fd := range []int{imageFD, backingFD} {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != unix.EBADF {
+				t.Errorf("FcntlInt(%d, F_GETFD) got err = %v, want %v (closed FD)", fd, err, unix.EBADF)
+			}
+		}
+	})
+
 	t.Run("GetFilesystemRootInodeFailure", func(t *testing.T) {
 		badRootImage := make([]byte, len(rootImage))
 		copy(badRootImage, rootImage)
@@ -401,4 +440,135 @@ func TestMountFailureClosesImageFD(t *testing.T) {
 			t.Errorf("FcntlInt(imageFD, F_GETFD) got err = %v, want %v (closed FD)", err, unix.EBADF)
 		}
 	})
+}
+
+// newDeviceTableImage returns an image from newTestImage whose file is a
+// chunk-based file of the given size with chunk indexes idxs, and whose device
+// table lists n extra devices of 4 blocks each at unified blocks 10, 14, and so
+// on.
+func newDeviceTableImage(n uint16, size uint64, idxs []erofs.ChunkIndex) []byte {
+	page := int(hostarch.PageSize)
+	data := newTestImage(erofs.FeatureIncompatChunkedFile|erofs.FeatureIncompatDeviceTable, erofs.InodeCompact{Format: erofs.InodeDataLayoutChunkBased << erofs.InodeDataLayoutBit, Size: uint32(size), RawBlockAddr: erofs.ChunkFormatIndexes})
+	var sb erofs.SuperBlock
+	sb.UnmarshalUnsafe(data[erofs.SuperBlockOffset:])
+	sb.ExtraDevices = n
+	sb.DevTableSlotOff = uint16(8 * page / erofs.DeviceSlotSize)
+	sb.MarshalUnsafe(data[erofs.SuperBlockOffset:])
+	for k := range int(n) {
+		slot := erofs.DeviceSlot{BlocksLo: 4, UniAddrLo: 10 + uint32(k)*4}
+		slot.MarshalUnsafe(data[8*page+k*erofs.DeviceSlotSize:])
+	}
+	off := testFileNid<<erofs.InodeSlotBits + erofs.InodeCompactSize
+	for _, idx := range idxs {
+		idx.MarshalUnsafe(data[off:])
+		off += erofs.ChunkIndexSize
+	}
+	return data
+}
+
+// TestDeviceTableReadAndMMap reads and maps a file whose chunks are on extra
+// devices, which are either in backing files or in the image file.
+func TestDeviceTableReadAndMMap(t *testing.T) {
+	page := int(hostarch.PageSize)
+	size := 4*page + 17
+	data := newDeviceTableImage(2, uint64(size), []erofs.ChunkIndex{
+		{DeviceID: 2, StartBlkLo: 1},
+		{DeviceID: 1, StartBlkLo: 2},
+		{DeviceID: 1, StartBlkLo: 3},
+		{DeviceID: 0, StartBlkLo: 5},
+		{DeviceID: 1, StartBlkLo: erofs.NullAddr},
+	})
+	// Devices 1 and 2 are at unified blocks [10, 14) and [14, 18).
+	data = append(data, make([]byte, 8*page)...)
+	for j := 5 * page; j < len(data); j++ {
+		// Leave the device table in block 8 intact.
+		if j/page != 8 {
+			data[j] = byte(j % 251)
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		backingFiles bool
+	}{
+		{name: "flatdev"},
+		{name: "backing files", backingFiles: true},
+	} {
+		image := data
+		var devices [][]byte
+		files := []uint16{0, 0, 0}
+		if tc.backingFiles {
+			// Leave the devices' data only in the backing files.
+			image = data[:10*page]
+			devices = [][]byte{data[10*page : 14*page], data[14*page : 18*page]}
+			files = []uint16{2, 1, 0}
+		}
+		want := make([]byte, 5*page)
+		copy(want, data[15*page:16*page])
+		copy(want[page:], data[12*page:14*page])
+		copy(want[3*page:], data[5*page:6*page])
+		for _, useRead := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read=%t", tc.name, useRead), func(t *testing.T) {
+				fd := openTestFile(t, image, devices...)
+				ctx := contexttest.Context(t)
+				fs := fd.inode().fs
+				fs.useReadForIO = useRead
+				got := make([]byte, size+1)
+				n, err := fd.PRead(ctx, usermem.BytesIOSequence(got), 0, vfs.ReadOptions{})
+				if err != nil && err != io.EOF {
+					t.Fatalf("PRead: %v", err)
+				}
+				if n != int64(size) || !bytes.Equal(got[:n], want[:size]) {
+					t.Fatalf("PRead returned %d incorrect bytes", n)
+				}
+				ts := checkMapping(t, fd, memmap.MappableRange{Start: 0, End: uint64(5 * page)}, want)
+				for k, file := range files {
+					if ts[k].File != &fs.memmapFiles[file] {
+						t.Errorf("translation %d is into %v, want file %d", k, ts[k].File, file)
+					}
+				}
+				if ts[1].Source.Length() != uint64(2*page) {
+					t.Errorf("contiguous chunks on one device translated separately: %+v", ts[1])
+				}
+				if got, want := fs.statFS().Blocks, uint64(10+2*4); got != want {
+					t.Errorf("statfs blocks = %d, want %d", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestBackingFileRestore restores a filesystem with new backing files for its
+// extra devices, and checks that reads and mappings use them in order.
+func TestBackingFileRestore(t *testing.T) {
+	page := int(hostarch.PageSize)
+	data := newDeviceTableImage(2, uint64(2*page), []erofs.ChunkIndex{
+		{DeviceID: 2, StartBlkLo: 1},
+		{DeviceID: 1, StartBlkLo: 0},
+	})
+	fd := openTestFile(t, data, make([]byte, 4*page), make([]byte, 4*page))
+	fs := fd.inode().fs
+	fs.iopts = InternalFilesystemOptions{
+		UniqueID:             checkpoint.ResourceID{Path: "/image"},
+		BackingFileUniqueIDs: []checkpoint.ResourceID{{Path: "/device1"}, {Path: "/device2"}},
+	}
+	// The restored backing files hold other bytes, which reads must return.
+	devices := [][]byte{bytes.Repeat([]byte{1}, 4*page), bytes.Repeat([]byte{2}, 4*page)}
+	fdmap := map[checkpoint.ResourceID]int{fs.iopts.UniqueID: tempFD(t, data)}
+	for k, id := range fs.iopts.BackingFileUniqueIDs {
+		fdmap[id] = tempFD(t, devices[k])
+	}
+	saved := *fs.image
+	ctx := contexttest.Context(t)
+	fs.afterLoad(context.WithValues(ctx, map[any]any{
+		pgalloc.CtxMemoryFile:         fs.memoryFile,
+		vfs.CtxRestoreFilesystemFDMap: fdmap,
+	}))
+	saved.Close()
+
+	want := append(bytes.Repeat([]byte{2}, page), bytes.Repeat([]byte{1}, page)...)
+	got := make([]byte, len(want))
+	if n, err := fd.PRead(ctx, usermem.BytesIOSequence(got), 0, vfs.ReadOptions{}); n != int64(len(want)) || !bytes.Equal(got, want) {
+		t.Fatalf("PRead returned %d incorrect bytes: %v", n, err)
+	}
+	checkMapping(t, fd, memmap.MappableRange{Start: 0, End: uint64(2 * page)}, want)
 }

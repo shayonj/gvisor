@@ -157,7 +157,9 @@ func (sb *SuperBlock) BlockSize() uint32 {
 	return 1 << sb.BlockSizeBits
 }
 
-// BlockAddrToOffset converts block addr to the offset in image file.
+// BlockAddrToOffset converts block addr to its offset in the image's unified
+// address space, which for the image's own blocks is the offset in the image
+// file.
 func (sb *SuperBlock) BlockAddrToOffset(addr uint32) uint64 {
 	return uint64(addr) << sb.BlockSizeBits
 }
@@ -252,13 +254,19 @@ func (d *Dirent) Nid() uint64 {
 //
 // +stateify savable
 type Image struct {
-	src   *os.File `state:"nosave"`
-	bytes []byte   `state:"nosave"`
-	sb    SuperBlock
+	// imageFile is the image file. Unlike file-backed Linux, which looks up
+	// metadata blocks in the device table too, all metadata comes from it.
+	imageFile mappedFile `state:"nosave"`
 
-	// devices are the image's extra devices, in device table order. The data
-	// of each device with blocks is in the image file at its unified address.
+	sb SuperBlock
+
+	// devices are the image's extra devices, in device table order.
 	devices []device `state:"nosave"`
+
+	// backingFiles are the backing files of the extra devices, in device
+	// table order. They are empty in flatdev mode, where the data of each
+	// device with blocks is in the image file at its unified address.
+	backingFiles []mappedFile `state:"nosave"`
 
 	// deviceIDMask masks the device IDs in chunk indexes.
 	deviceIDMask uint16 `state:"nosave"`
@@ -266,6 +274,12 @@ type Image struct {
 	// totalBlocks is the total number of blocks of the image and its extra
 	// devices.
 	totalBlocks uint64 `state:"nosave"`
+}
+
+// mappedFile is a file that holds an image's data, mapped whole for reading.
+type mappedFile struct {
+	src   *os.File
+	bytes []byte
 }
 
 // device is an extra device of an image, as the device table describes it.
@@ -278,39 +292,58 @@ type device struct {
 	blocks uint32
 }
 
-// OpenImage returns an Image providing access to the contents in the image file src.
+// OpenImage returns an Image providing access to the contents in the image file
+// src. backingFiles are the backing files of the image's extra devices in
+// device table order, or empty to read the devices from src at their unified
+// addresses.
 //
-// On success, the ownership of src is transferred to Image.
-func OpenImage(src *os.File) (*Image, error) {
-	i := &Image{src: src}
+// On success, the ownership of src and backingFiles is transferred to Image.
+func OpenImage(src *os.File, backingFiles []*os.File) (*Image, error) {
+	i := &Image{imageFile: mappedFile{src: src}}
 
 	var cu cleanup.Cleanup
 	defer cu.Clean()
 
-	stat, err := i.src.Stat()
-	if err != nil {
+	var err error
+	if i.imageFile.bytes, err = mmapFile(src); err != nil {
 		return nil, err
 	}
-	i.bytes, err = unix.Mmap(int(i.src.Fd()), 0, int(stat.Size()), unix.PROT_READ, unix.MAP_SHARED)
-	if err != nil {
-		return nil, err
-	}
-	cu.Add(func() { unix.Munmap(i.bytes) })
+	cu.Add(func() { unix.Munmap(i.imageFile.bytes) })
 
 	if err := i.initSuperBlock(); err != nil {
 		return nil, err
 	}
-	if err := i.initDevices(); err != nil {
+	if err := i.initDevices(backingFiles); err != nil {
 		return nil, err
 	}
 	cu.Release()
 	return i, nil
 }
 
+// mmapFile maps all of f for reading. An empty file has no mapping.
+func mmapFile(f *os.File) ([]byte, error) {
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if stat.Size() == 0 {
+		return nil, nil
+	}
+	return unix.Mmap(int(f.Fd()), 0, int(stat.Size()), unix.PROT_READ, unix.MAP_SHARED)
+}
+
+// close unmaps and closes the file.
+func (f *mappedFile) close() {
+	unix.Munmap(f.bytes)
+	f.src.Close()
+}
+
 // Close closes the image.
 func (i *Image) Close() {
-	unix.Munmap(i.bytes)
-	i.src.Close()
+	for k := range i.backingFiles {
+		i.backingFiles[k].close()
+	}
+	i.imageFile.close()
 }
 
 // SuperBlock returns a copy of the image's superblock.
@@ -371,7 +404,7 @@ func (i *Image) verifyChecksum() error {
 	checksum := crc32.Checksum(marshal.Marshal(&sb), table)
 
 	off := SuperBlockOffset + uint64(i.sb.SizeBytes())
-	if bytes, err := i.BytesAt(off, uint64(i.BlockSize())-off); err != nil {
+	if bytes, err := i.imageFile.BytesAt(off, uint64(i.BlockSize())-off); err != nil {
 		return fmt.Errorf("image size is too small")
 	} else {
 		checksum = ^crc32.Update(checksum, table, bytes)
@@ -383,16 +416,25 @@ func (i *Image) verifyChecksum() error {
 	return nil
 }
 
-// initDevices reads the image's extra devices from the device table.
-func (i *Image) initDevices() error {
+// initDevices reads the image's extra devices from the device table and maps
+// their backing files, which must match the table one for one. Like Linux, an
+// image without backing files reads its devices from the image file (flatdev
+// mode).
+func (i *Image) initDevices(files []*os.File) error {
 	i.totalBlocks = uint64(i.sb.Blocks)
-	if i.sb.FeatureIncompat&FeatureIncompatDeviceTable == 0 || i.sb.ExtraDevices == 0 {
+	n := 0
+	if i.sb.FeatureIncompat&FeatureIncompatDeviceTable != 0 {
+		n = int(i.sb.ExtraDevices)
+	}
+	if len(files) != 0 && len(files) != n {
+		return fmt.Errorf("image has %d extra devices, but %d backing files were given: %w", n, len(files), linuxerr.EINVAL)
+	}
+	if n == 0 {
 		return nil
 	}
-	n := i.sb.ExtraDevices
 	// Like Linux, ignore device ID bits above those needed to hold n.
-	i.deviceIDMask = uint16(uint32(1)<<bits.Len16(n) - 1)
-	fileBlocks := uint64(len(i.bytes)) >> i.sb.BlockSizeBits
+	i.deviceIDMask = uint16(uint32(1)<<bits.Len16(uint16(n)) - 1)
+	fileBlocks := uint64(len(i.imageFile.bytes)) >> i.sb.BlockSizeBits
 	i.devices = make([]device, n)
 	for k := range i.devices {
 		var slot DeviceSlot
@@ -402,11 +444,15 @@ func (i *Image) initDevices() error {
 		}
 		// The high halves of the slot's fields are used only by 48-bit
 		// images, which are refused.
-		//
+		i.devices[k] = device{uniAddr: slot.UniAddrLo, blocks: slot.BlocksLo}
+		i.totalBlocks += uint64(slot.BlocksLo)
+		if len(files) != 0 {
+			continue
+		}
 		// Unlike Linux, which reads whatever is at a device's unified
 		// addresses, refuse a device whose data isn't in the image file. A
-		// device without blocks mounts as on Linux, and mapDev fails reads
-		// of its chunks.
+		// device without blocks mounts as on Linux, and mapExtent fails
+		// reads of its chunks.
 		if slot.BlocksLo != 0 {
 			if slot.UniAddrLo == 0 {
 				return fmt.Errorf("extra device %d has no unified address", k+1)
@@ -415,54 +461,138 @@ func (i *Image) initDevices() error {
 				return fmt.Errorf("extra device %d ends at block %d, past the image's %d blocks", k+1, end, fileBlocks)
 			}
 		}
-		i.devices[k] = device{uniAddr: slot.UniAddrLo, blocks: slot.BlocksLo}
-		i.totalBlocks += uint64(slot.BlocksLo)
 	}
+	var cu cleanup.Cleanup
+	defer cu.Clean()
+	backingFiles := make([]mappedFile, 0, len(files))
+	for k, f := range files {
+		b, err := mmapFile(f)
+		if err != nil {
+			return fmt.Errorf("mapping the backing file of extra device %d: %w", k+1, err)
+		}
+		cu.Add(func() { unix.Munmap(b) })
+		backingFiles = append(backingFiles, mappedFile{src: f, bytes: b})
+	}
+	cu.Release()
+	i.backingFiles = backingFiles
 	return nil
 }
 
-// mapDev returns the block of the image file that holds the n blocks from
-// block blk of device dev, or false if the image has no device dev or the
-// blocks run past the device's end. Like Linux without backing files, an extra
-// device's blocks are in the image file at the device's unified address.
+// NumFiles returns the number of files that hold the image's data: the image
+// file and the backing files of its extra devices.
+func (i *Image) NumFiles() int {
+	return 1 + len(i.backingFiles)
+}
+
+// file returns the image file if k is 0, or the backing file of extra device k
+// otherwise.
 //
-// Unlike Linux, which reads whatever is at the unified addresses past a
-// device's end, mapDev refuses blocks past it, which belong to another device
-// or to none, such as the blocks of a device without blocks whose data is in
-// another file.
-func (i *Image) mapDev(dev uint16, blk, n uint64) (uint64, bool) {
-	if dev == 0 {
-		return blk, true
+// Precondition: k < i.NumFiles().
+func (i *Image) file(k uint16) *mappedFile {
+	if k == 0 {
+		return &i.imageFile
 	}
-	if int(dev) > len(i.devices) {
-		return 0, false
-	}
-	d := i.devices[dev-1]
-	if blk+n > uint64(d.blocks) {
-		return 0, false
-	}
-	return uint64(d.uniAddr) + blk, true
+	return &i.backingFiles[k-1]
 }
 
-// FD returns the host FD of underlying image file.
-func (i *Image) FD() int {
-	return int(i.src.Fd())
+// mapExtent sets e.FileIndex and e.FileOff to the file and offset that hold
+// the data of extent e, whose first block has device address addr, or returns
+// false if the image has no such device or, without backing files, e runs past
+// its device's end.
+//
+// Without backing files, like Linux, an extra device's blocks are in the image
+// file at the device's unified address. Unlike Linux, which reads whatever is
+// at the unified addresses past a device's end, mapExtent refuses blocks past
+// it, which belong to another device or to none, such as the blocks of a device
+// without blocks whose data is in another file.
+//
+// With backing files, a block of device 0 goes through mapUnified. As Linux
+// does for flat layouts, e then starts at the block of offset off and maps to
+// the device that holds that block. Unlike Linux, which maps the rest of the
+// extent to the same device, e ends where that device's range ends, so every
+// block reads from the device whose range holds it.
+func (i *Image) mapExtent(e *Extent, off, addr uint64) bool {
+	bits := i.sb.BlockSizeBits
+	dev, blk := uint16(addr>>deviceAddrShift), addr&(1<<deviceAddrShift-1)
+	switch {
+	case dev == 0 && len(i.backingFiles) != 0:
+		skip := (off - e.Off) >> bits
+		e.Off += skip << bits
+		e.Length -= skip << bits
+		var n uint64
+		if e.FileIndex, blk, n = i.mapUnified(blk + skip); n < e.Length>>bits {
+			e.Length = n << bits
+		}
+	case dev == 0:
+	case int(dev) > len(i.devices):
+		return false
+	case len(i.backingFiles) == 0:
+		d := i.devices[dev-1]
+		if blk+e.Length>>bits > uint64(d.blocks) {
+			return false
+		}
+		blk += uint64(d.uniAddr)
+	default:
+		e.FileIndex = dev
+	}
+	e.FileOff = blk << bits
+	return true
 }
 
-// checkRange checks whether the range [off, off+n) is valid.
-func (i *Image) checkRange(off, n uint64) bool {
-	size := uint64(len(i.bytes))
+// mapUnified returns the file that holds block blk of device 0 of an image
+// with backing files, the block's index in that file, and the number of blocks
+// from blk to the end of its range in that file. Like Linux, a block in an
+// extra device's unified address range is on that device. Unlike Linux, which
+// looks up every block in the device table, the image's own blocks are always
+// in the image file.
+func (i *Image) mapUnified(blk uint64) (uint16, uint64, uint64) {
+	if blk < uint64(i.sb.Blocks) {
+		return 0, blk, uint64(i.sb.Blocks) - blk
+	}
+	n := uint64(math.MaxUint64)
+	for k := range i.devices {
+		start, blocks := uint64(i.devices[k].uniAddr), uint64(i.devices[k].blocks)
+		switch {
+		case start == 0:
+		case blk < start:
+			n = min(n, start-blk)
+		case blk-start < blocks:
+			return uint16(k + 1), blk - start, blocks - (blk - start)
+		}
+	}
+	return 0, blk, n
+}
+
+// FileFD returns the host FD of the image file if k is 0, or of the backing
+// file of extra device k otherwise.
+//
+// Precondition: k < i.NumFiles().
+func (i *Image) FileFD(k uint16) int {
+	return int(i.file(k).src.Fd())
+}
+
+// FileBytesAt returns the bytes at [off, off+n) of the image file if k is 0,
+// or of the backing file of extra device k otherwise.
+//
+// Precondition: k < i.NumFiles().
+func (i *Image) FileBytesAt(k uint16, off, n uint64) ([]byte, error) {
+	return i.file(k).BytesAt(off, n)
+}
+
+// checkRange checks whether the range [off, off+n) is within the file.
+func (f *mappedFile) checkRange(off, n uint64) bool {
+	size := uint64(len(f.bytes))
 	end := off + n
 	return off < size && off <= end && end <= size
 }
 
-// BytesAt returns the bytes at [off, off+n) of the image.
-func (i *Image) BytesAt(off, n uint64) ([]byte, error) {
-	if ok := i.checkRange(off, n); !ok {
-		log.Warningf("Invalid byte range (off: 0x%x, n: 0x%x) for image (size: 0x%x)", off, n, len(i.bytes))
+// BytesAt returns the bytes at [off, off+n) of the file.
+func (f *mappedFile) BytesAt(off, n uint64) ([]byte, error) {
+	if ok := f.checkRange(off, n); !ok {
+		log.Warningf("Invalid byte range (off: 0x%x, n: 0x%x) for %s (size: 0x%x)", off, n, f.src.Name(), len(f.bytes))
 		return nil, linuxerr.EFAULT
 	}
-	return i.bytes[off : off+n], nil
+	return f.bytes[off : off+n], nil
 }
 
 // checkInodeAlignment checks whether off matches inode's alignment requirement.
@@ -478,10 +608,10 @@ func (i *Image) inodeFormatAt(off uint64) (uint16, error) {
 	if ok := checkInodeAlignment(off); !ok {
 		return 0, linuxerr.EFAULT
 	}
-	if ok := i.checkRange(off, 2); !ok {
+	if ok := i.imageFile.checkRange(off, 2); !ok {
 		return 0, linuxerr.EFAULT
 	}
-	return *(*uint16)(i.pointerAt(off)), nil
+	return *(*uint16)(i.imageFile.pointerAt(off)), nil
 }
 
 // inodeCompactAt returns a pointer to the compact inode at offset off within
@@ -490,10 +620,10 @@ func (i *Image) inodeCompactAt(off uint64) (*InodeCompact, error) {
 	if ok := checkInodeAlignment(off); !ok {
 		return nil, linuxerr.EFAULT
 	}
-	if ok := i.checkRange(off, InodeCompactSize); !ok {
+	if ok := i.imageFile.checkRange(off, InodeCompactSize); !ok {
 		return nil, linuxerr.EFAULT
 	}
-	return (*InodeCompact)(i.pointerAt(off)), nil
+	return (*InodeCompact)(i.imageFile.pointerAt(off)), nil
 }
 
 // inodeExtendedAt returns a pointer to the extended inode at offset off within
@@ -502,28 +632,27 @@ func (i *Image) inodeExtendedAt(off uint64) (*InodeExtended, error) {
 	if ok := checkInodeAlignment(off); !ok {
 		return nil, linuxerr.EFAULT
 	}
-	if ok := i.checkRange(off, InodeExtendedSize); !ok {
+	if ok := i.imageFile.checkRange(off, InodeExtendedSize); !ok {
 		return nil, linuxerr.EFAULT
 	}
-	return (*InodeExtended)(i.pointerAt(off)), nil
+	return (*InodeExtended)(i.imageFile.pointerAt(off)), nil
 }
 
-// direntAt returns a pointer to the dirent at offset off within the memory
-// backed by image.
-func (i *Image) direntAt(off uint64) (*Dirent, error) {
+// direntAt returns a pointer to the dirent at offset off within the file.
+func (f *mappedFile) direntAt(off uint64) (*Dirent, error) {
 	// Each valid dirent should be aligned to 4 bytes.
 	if off&3 != 0 {
 		return nil, linuxerr.EFAULT
 	}
-	if ok := i.checkRange(off, DirentSize); !ok {
+	if ok := f.checkRange(off, DirentSize); !ok {
 		return nil, linuxerr.EFAULT
 	}
-	return (*Dirent)(i.pointerAt(off)), nil
+	return (*Dirent)(f.pointerAt(off)), nil
 }
 
 // unmarshalAt deserializes data from the bytes at [off, off+n) of the image.
 func (i *Image) unmarshalAt(data marshal.Marshallable, off uint64) error {
-	bytes, err := i.BytesAt(off, uint64(data.SizeBytes()))
+	bytes, err := i.imageFile.BytesAt(off, uint64(data.SizeBytes()))
 	if err != nil {
 		log.Warningf("Failed to deserialize %T from 0x%x.", data, off)
 		return err
@@ -776,9 +905,14 @@ type Extent struct {
 	// inline data.
 	Length uint64
 
-	// ImageOff is the offset of the extent's data within the image file. It
-	// is valid only if Mapped is true.
-	ImageOff uint64
+	// FileOff is the offset of the extent's data within the file that
+	// FileIndex names. It is valid only if Mapped is true.
+	FileOff uint64
+
+	// FileIndex is the image's file that holds the extent's data: 0 for the
+	// image file, or k for the backing file of extra device k. It is valid
+	// only if Mapped is true.
+	FileIndex uint16
 
 	// Mapped is false for a sparse hole, which reads as zeroes.
 	Mapped bool
@@ -792,25 +926,30 @@ type Extent struct {
 // Precondition: off < i.Size().
 func (i *Inode) MapBlocks(off uint64) (Extent, error) {
 	var e Extent
+	// addr is the device address of the first block of a mapped extent that
+	// isn't inline.
+	var addr uint64
 	switch dataLayout := i.DataLayout(); dataLayout {
 	case InodeDataLayoutFlatPlain:
 		blockMask := uint64(i.image.BlockSize()) - 1
-		e = Extent{Length: (i.size + blockMask) &^ blockMask, ImageOff: i.dataOff, Mapped: true}
+		e = Extent{Length: (i.size + blockMask) &^ blockMask, Mapped: true}
 		if e.Length < i.size {
 			return Extent{}, linuxerr.EUCLEAN
 		}
+		addr = i.dataOff >> i.image.sb.BlockSizeBits
 
 	case InodeDataLayoutFlatInline:
 		tailOff := i.size &^ (uint64(i.image.BlockSize()) - 1)
 		if off < tailOff {
-			e = Extent{Length: tailOff, ImageOff: i.dataOff, Mapped: true}
+			e = Extent{Length: tailOff, Mapped: true}
+			addr = i.dataOff >> i.image.sb.BlockSizeBits
 		} else {
-			e = Extent{Off: tailOff, Length: i.size - tailOff, ImageOff: i.idataOff, Mapped: true, Inline: true}
+			e = Extent{Off: tailOff, Length: i.size - tailOff, FileOff: i.idataOff, Mapped: true, Inline: true}
 		}
 
 	case InodeDataLayoutChunkBased:
 		var err error
-		if e, err = i.mapChunks(off); err != nil {
+		if e, addr, err = i.mapChunks(off); err != nil {
 			return Extent{}, err
 		}
 
@@ -818,8 +957,19 @@ func (i *Inode) MapBlocks(off uint64) (Extent, error) {
 		log.Warningf("Unsupported data layout 0x%x at inode (nid=%v)", dataLayout, i.Nid())
 		return Extent{}, linuxerr.ENOTSUP
 	}
-	if e.Mapped && !i.image.checkRange(e.ImageOff, e.Length) {
-		log.Warningf("Invalid extent (off: 0x%x, length: 0x%x) at inode (nid=%v)", e.ImageOff, e.Length, i.Nid())
+	// Inline data is in the image file's metadata.
+	if e.Mapped && !e.Inline && !i.image.mapExtent(&e, off, addr) {
+		// An unknown device, or without backing files a run of chunks that
+		// reaches past its device's end, fails reads of this run, not the
+		// mount.
+		blk := addr & (1<<deviceAddrShift - 1)
+		log.Warningf("Chunks at blocks [%d, %d) of device %d are past the end of the device or of the device table at inode (nid=%v)", blk, blk+e.Length>>i.image.sb.BlockSizeBits, addr>>deviceAddrShift, i.Nid())
+		return Extent{}, linuxerr.EIO
+	}
+	// Unlike Linux, which fails the reads that reach past the end of a short
+	// backing file with EIO, fail the extent as for the image file.
+	if e.Mapped && !i.image.file(e.FileIndex).checkRange(e.FileOff, e.Length) {
+		log.Warningf("Invalid extent (file: %d, off: 0x%x, length: 0x%x) at inode (nid=%v)", e.FileIndex, e.FileOff, e.Length, i.Nid())
 		return Extent{}, linuxerr.EUCLEAN
 	}
 	return e, nil
@@ -867,23 +1017,24 @@ const deviceAddrShift = 48
 // the image. Without extra devices, the device ID mask is 0, so the device ID
 // is ignored.
 func (i *Inode) chunkAddr(off uint64) (uint64, error) {
-	if !i.image.checkRange(off, i.chunkEntrySize()) {
+	if !i.image.imageFile.checkRange(off, i.chunkEntrySize()) {
 		log.Warningf("Chunk map out of range at inode (nid=%v)", i.Nid())
 		return 0, linuxerr.EUCLEAN
 	}
 	if i.chunkFormat&ChunkFormatIndexes != 0 {
-		idx := (*ChunkIndex)(i.image.pointerAt(off))
+		idx := (*ChunkIndex)(i.image.imageFile.pointerAt(off))
 		return uint64(idx.DeviceID&i.image.deviceIDMask)<<deviceAddrShift | uint64(idx.StartBlkLo), nil
 	}
-	return uint64(*(*uint32)(i.image.pointerAt(off))), nil
+	return uint64(*(*uint32)(i.image.imageFile.pointerAt(off))), nil
 }
 
-// mapChunks returns the extent containing offset off of a chunk-based inode.
-// Like Linux, it merges adjacent chunks that are contiguous on one device or
-// are all holes, scanning only the map entries within one block.
+// mapChunks returns the extent containing offset off of a chunk-based inode,
+// and the device address of its first block if it is mapped. Like Linux, it
+// merges adjacent chunks that are contiguous on one device or are all holes,
+// scanning only the map entries within one block.
 //
 // Precondition: off < i.size.
-func (i *Inode) mapChunks(off uint64) (Extent, error) {
+func (i *Inode) mapChunks(off uint64) (Extent, uint64, error) {
 	bits := i.chunkBits()
 	unit := i.chunkEntrySize()
 	blockMask := uint64(i.image.BlockSize()) - 1
@@ -892,7 +1043,7 @@ func (i *Inode) mapChunks(off uint64) (Extent, error) {
 	end := min((pos+blockMask+1)&^blockMask, i.dataOff+((i.size-1)>>bits+1)*unit)
 	addr, err := i.chunkAddr(pos)
 	if err != nil {
-		return Extent{}, err
+		return Extent{}, 0, err
 	}
 	// Like Linux, a null block address is a hole whatever its device ID.
 	hole := uint32(addr) == NullAddr
@@ -900,7 +1051,7 @@ func (i *Inode) mapChunks(off uint64) (Extent, error) {
 	for ; pos+n*unit < end; n++ {
 		next, err := i.chunkAddr(pos + n*unit)
 		if err != nil {
-			return Extent{}, err
+			return Extent{}, 0, err
 		}
 		if hole {
 			if uint32(next) != NullAddr {
@@ -914,26 +1065,15 @@ func (i *Inode) mapChunks(off uint64) (Extent, error) {
 	if rest := i.size - e.Off; rest < e.Length {
 		e.Length = (rest + blockMask) &^ blockMask
 	}
-	if !hole {
-		dev := uint16(addr >> deviceAddrShift)
-		devBlk := addr & (1<<deviceAddrShift - 1)
-		blocks := e.Length >> i.image.sb.BlockSizeBits
-		blk, ok := i.image.mapDev(dev, devBlk, blocks)
-		if !ok {
-			// An unknown device, or a run of chunks that reaches past its
-			// device's end, fails reads of this run, not the mount.
-			log.Warningf("Chunks at blocks [%d, %d) of device %d are past the end of the device or of the device table at inode (nid=%v)", devBlk, devBlk+blocks, dev, i.Nid())
-			return Extent{}, linuxerr.EIO
-		}
-		e.ImageOff = blk << i.image.sb.BlockSizeBits
-		e.Mapped = true
-	}
-	return e, nil
+	e.Mapped = !hole
+	return e, addr, nil
 }
 
 // blockData represents the information of the data in a block.
 type blockData struct {
-	// base indicates the data offset within the image.
+	// file is the image's file that holds the data.
+	file *mappedFile
+	// base indicates the data offset within file.
 	base uint64
 	// size indicates the data size.
 	size uint32
@@ -941,28 +1081,38 @@ type blockData struct {
 
 // valid indicates whether this is valid information about the data in a block.
 func (b *blockData) valid() bool {
-	// The data offset within the image will never be zero.
-	return b.base > 0
+	return b.file != nil
 }
 
 // getBlockDataInfo returns the information of the data in the block identified by
-// blockIdx of this inode.
+// blockIdx of this inode. It places a block that isn't inline at its address in
+// the image file, and callers move it to its backing file with mapBlockData,
+// which this function can't call and still be inlined.
 //
 // Precondition: blockIdx < i.blocks.
 func (i *Inode) getBlockDataInfo(blockIdx uint64) blockData {
-	blockSize := i.image.BlockSize()
 	lastBlock := blockIdx == i.blocks-1
-	base := i.idataOff
-	if !lastBlock || base == 0 {
-		base = i.dataOff + blockIdx*uint64(blockSize)
+	b := blockData{file: &i.image.imageFile, base: i.idataOff, size: i.image.sb.BlockSize()}
+	if !lastBlock || b.base == 0 {
+		b.base = i.dataOff + blockIdx<<i.image.sb.BlockSizeBits
 	}
-	size := blockSize
-	if lastBlock {
-		if tailSize := uint32(i.size) & (blockSize - 1); tailSize != 0 {
-			size = tailSize
-		}
+	if tailSize := uint32(i.size) & (b.size - 1); lastBlock && tailSize != 0 {
+		b.size = tailSize
 	}
-	return blockData{base, size}
+	return b
+}
+
+// mapBlockData points b, the data of block blockIdx of this inode at its
+// unified address in the image file, at the file and offset that hold the
+// block, as MapBlocks does for regular files.
+//
+// Precondition: The image has backing files.
+func (i *Inode) mapBlockData(b *blockData, blockIdx uint64) {
+	if blockIdx == i.blocks-1 && i.idataOff != 0 {
+		return
+	}
+	k, blk, _ := i.image.mapUnified(b.base >> i.image.sb.BlockSizeBits)
+	b.file, b.base = i.image.file(k), blk<<i.image.sb.BlockSizeBits
 }
 
 // getDirentName returns the name of dirent d in the given block of this inode.
@@ -1005,7 +1155,7 @@ func (i *Inode) getDirentName(d *Dirent, block blockData, lastDirent bool) ([]by
 		return corruptionErr()
 	}
 	nameLen := uint64(nameEnd - uint32(d.NameOff))
-	name, err := i.image.BytesAt(block.base+uint64(d.NameOff), nameLen)
+	name, err := block.file.BytesAt(block.base+uint64(d.NameOff), nameLen)
 	if err != nil {
 		return nil, err
 	}
@@ -1022,7 +1172,7 @@ func (i *Inode) getDirentName(d *Dirent, block blockData, lastDirent bool) ([]by
 
 // getDirent0 returns a pointer to the first dirent in the given block of this inode.
 func (i *Inode) getDirent0(block blockData) (*Dirent, error) {
-	d0, err := i.image.direntAt(block.base)
+	d0, err := block.file.direntAt(block.base)
 	if err != nil {
 		return nil, err
 	}
@@ -1057,6 +1207,9 @@ func (i *Inode) Lookup(name string) (uint64, error) {
 		// Cast to uint64 to avoid overflow.
 		mid := uint64(bLeft+bRight) >> 1
 		block := i.getBlockDataInfo(mid)
+		if len(i.image.backingFiles) != 0 {
+			i.mapBlockData(&block, mid)
+		}
 		d0, err := i.getDirent0(block)
 		if err != nil {
 			return 0, err
@@ -1095,7 +1248,7 @@ func (i *Inode) Lookup(name string) (uint64, error) {
 		// the operands is MaxUint16/DirentSize.
 		mid := (dLeft + dRight) >> 1
 		direntOff := targetBlock.base + uint64(mid)*DirentSize
-		d, err := i.image.direntAt(direntOff)
+		d, err := targetBlock.file.direntAt(direntOff)
 		if err != nil {
 			return 0, err
 		}
@@ -1129,6 +1282,9 @@ func (i *Inode) IterDirents(cb func(name string, typ uint8, nid uint64) error) e
 	// Iterate all the blocks which contain dirents.
 	for blockIdx := uint64(0); blockIdx < i.blocks; blockIdx++ {
 		block := i.getBlockDataInfo(blockIdx)
+		if len(i.image.backingFiles) != 0 {
+			i.mapBlockData(&block, blockIdx)
+		}
 		d, err := i.getDirent0(block)
 		if err != nil {
 			return err
@@ -1157,7 +1313,7 @@ func (i *Inode) Readlink() (string, error) {
 	if !i.IsSymlink() {
 		return "", linuxerr.EINVAL
 	}
-	off := i.dataOff
+	b := blockData{file: &i.image.imageFile, base: i.dataOff}
 	size := i.size
 	if i.idataOff != 0 {
 		// Inline symlink data shouldn't cross block boundary.
@@ -1165,15 +1321,18 @@ func (i *Inode) Readlink() (string, error) {
 			log.Warningf("Inline data cross block boundary at inode (nid=%v)", i.Nid())
 			return "", linuxerr.EUCLEAN
 		}
-		off = i.idataOff
+		b.base = i.idataOff
 	} else {
+		if len(i.image.backingFiles) != 0 {
+			i.mapBlockData(&b, 0)
+		}
 		// This matches Linux's behaviour in fs/namei.c:page_get_link() and
 		// include/linux/namei.h:nd_terminate_link().
 		if maxSize := uint64(hostarch.PageSize) - 1; size > maxSize {
 			size = maxSize
 		}
 	}
-	target, err := i.image.BytesAt(off, size)
+	target, err := b.file.BytesAt(b.base, size)
 	if err != nil {
 		return "", err
 	}

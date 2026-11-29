@@ -88,7 +88,7 @@ func validateMounts(field, cName string, o, n []specs.Mount) error {
 		oldMnt.GIDMappings, mnt.GIDMappings = []specs.LinuxIDMapping{}, []specs.LinuxIDMapping{}
 
 		oldMnt.Source, mnt.Source = "", ""
-		if !reflect.DeepEqual(oldMnt, mnt) {
+		if !reflect.DeepEqual(clearErofsBackingFilePaths(oldMnt), clearErofsBackingFilePaths(mnt)) {
 			return validateError(field, cName, o, n)
 		}
 	}
@@ -96,6 +96,22 @@ func validateMounts(field, cName string, o, n []specs.Mount) error {
 		return validateError(field, cName, o, n)
 	}
 	return nil
+}
+
+// clearErofsBackingFilePaths returns a copy of m that keeps one "device="
+// option for each extra device of an EROFS mount, without its backing file's
+// path, because backing files can move across checkpoint and restore like
+// m.Source.
+func clearErofsBackingFilePaths(m specs.Mount) specs.Mount {
+	if !IsErofsMount(m) {
+		return m
+	}
+	backingFiles, rest := SplitErofsDeviceOptions(m.Options)
+	for range backingFiles {
+		rest = append(rest, erofsDeviceOption)
+	}
+	m.Options = rest
+	return m
 }
 
 func validateDevices(field, cName string, o, n []specs.LinuxDevice) error {

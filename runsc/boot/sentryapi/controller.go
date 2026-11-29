@@ -294,7 +294,9 @@ type MountArgs struct {
 	// FsType is the filesystem type.
 	FsType string
 
-	// FilePayload contains the source image FD, if required by the filesystem.
+	// FilePayload contains the source image FD, if required by the
+	// filesystem. For EROFS, the image is followed by the backing files of
+	// its extra devices in device table order.
 	urpc.FilePayload
 }
 

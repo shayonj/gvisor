@@ -1856,3 +1856,42 @@ func TestOpenRegularFile(t *testing.T) {
 		})
 	}
 }
+
+// TestFixSpecErofsBackingFiles checks that fixSpec resolves the backing file
+// paths of EROFS mounts against the bundle, like their sources.
+func TestFixSpecErofsBackingFiles(t *testing.T) {
+	spec := specs.Spec{Mounts: []specs.Mount{
+		{Type: "erofs", Source: "image.erofs", Destination: "/a", Options: []string{"ro", "device=layer1.img", "device=/abs/layer2.img"}},
+		{Type: "bind", Source: "/src", Destination: "/b", Options: []string{"device=other"}},
+	}}
+	if err := fixSpec(&spec, "/bundle", nil); err != nil {
+		t.Fatalf("fixSpec: %v", err)
+	}
+	if got, want := spec.Mounts[0].Options, []string{"ro", "device=/bundle/layer1.img", "device=/abs/layer2.img"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("EROFS mount options = %q, want %q", got, want)
+	}
+	if got, want := spec.Mounts[1].Options, []string{"device=other"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("bind mount options = %q, want %q", got, want)
+	}
+}
+
+// TestValidateMountsErofsBackingFiles checks that restore accepts EROFS backing
+// files at new paths, but not a different number of them.
+func TestValidateMountsErofsBackingFiles(t *testing.T) {
+	mounts := func(opts ...string) []specs.Mount {
+		return []specs.Mount{{Destination: "/data", Type: "erofs", Source: "/old/image", Options: opts}}
+	}
+	old := mounts("ro", "device=/old/layer0", "device=/old/layer1")
+	if err := validateMounts("Mounts", "test", old, mounts("ro", "device=/new/layer0", "device=/new/layer1")); err != nil {
+		t.Errorf("validateMounts with moved backing files: %v", err)
+	}
+	if err := validateMounts("Mounts", "test", old, mounts("ro", "device=/new/layer0")); err == nil {
+		t.Errorf("validateMounts with a missing backing file succeeded")
+	}
+	// The second of two equal mounts is compared with the first as stored,
+	// so clearing device paths must not change the stored mount.
+	twice := append(mounts("ro", "device=/new/layer0", "device=/new/layer1"), mounts("ro", "device=/new/layer0", "device=/new/layer1")...)
+	if err := validateMounts("Mounts", "test", old, twice); err != nil {
+		t.Errorf("validateMounts with a duplicate mount: %v", err)
+	}
+}

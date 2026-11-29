@@ -16,6 +16,7 @@ package specutils
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -126,6 +127,12 @@ type GoferMountConf struct {
 	Upper GoferMountConfUpperType `json:"upper"`
 	Size  string                  `json:"size,omitempty"`
 
+	// ErofsBackingFileCount is the number of backing files of the extra
+	// devices of an EROFS image, whose FDs follow the image's. runsc states it
+	// rather than the sentry counting the spec's device= options, so a sentry
+	// never takes FDs that an older runsc didn't send.
+	ErofsBackingFileCount int `json:"erofsBackingFileCount,omitempty"`
+
 	// NonDir is true if the gofer reported that the mounted target is not a
 	// directory. It is not part of the string form: ApplyResolvedMounts sets
 	// it.
@@ -141,6 +148,9 @@ func (g GoferMountConf) String() string {
 	res := fmt.Sprintf("%s:%s", g.Lower, g.Upper)
 	if g.SuppressDirectFS {
 		res += ":nodirectfs"
+	}
+	if g.ErofsBackingFileCount != 0 {
+		res += ":backing-files=" + strconv.Itoa(g.ErofsBackingFileCount)
 	}
 	if g.Size != "" {
 		res += ":size=" + g.Size
@@ -165,6 +175,16 @@ func (g *GoferMountConf) Set(v string) error {
 	if len(rest) > 0 && rest[0] == "nodirectfs" {
 		parsed.SuppressDirectFS = true
 		rest = rest[1:]
+	}
+	if len(rest) > 0 {
+		if n, ok := strings.CutPrefix(rest[0], "backing-files="); ok {
+			files, err := strconv.Atoi(n)
+			if err != nil {
+				return fmt.Errorf("invalid gofer mount config format: %q", v)
+			}
+			parsed.ErofsBackingFileCount = files
+			rest = rest[1:]
+		}
 	}
 	if len(rest) > 0 {
 		size, ok := strings.CutPrefix(rest[0], "size=")
@@ -213,7 +233,7 @@ func (g GoferMountConf) ShouldUseErofs() bool {
 
 // valid returns true if this is a valid gofer mount config.
 func (g GoferMountConf) valid() bool {
-	return g.Lower < LowerMax && g.Upper < UpperMax && (g.Lower != NoneLower || g.Upper != NoOverlay)
+	return g.Lower < LowerMax && g.Upper < UpperMax && (g.Lower != NoneLower || g.Upper != NoOverlay) && g.ErofsBackingFileCount >= 0 && (g.ErofsBackingFileCount == 0 || g.Lower == Erofs)
 }
 
 // GoferMountConfFlags can be used with GoferMountConf flags that appear

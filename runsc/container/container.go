@@ -1298,39 +1298,44 @@ func (c *Container) forEachSelfMount(fn func(mountSrc string)) {
 	}
 }
 
-func createGoferConf(overlayMedium config.OverlayMedium, overlaySize string, mountType string, mountSrc string) (specutils.GoferMountConf, error) {
-	var lower specutils.GoferMountConfLowerType
+func createGoferConf(overlayMedium config.OverlayMedium, overlaySize string, mountType string, mountSrc string, erofsBackingFileCount int) (specutils.GoferMountConf, error) {
+	conf := specutils.GoferMountConf{Size: overlaySize, ErofsBackingFileCount: erofsBackingFileCount}
 	switch mountType {
 	case sentryapi.Bind:
-		lower = specutils.Lisafs
+		conf.Lower = specutils.Lisafs
 	case "tmpfs":
-		lower = specutils.NoneLower
+		conf.Lower = specutils.NoneLower
 	case "erofs":
-		lower = specutils.Erofs
+		conf.Lower = specutils.Erofs
 	default:
 		return specutils.GoferMountConf{}, fmt.Errorf("unsupported mount type %q in mount hint", mountType)
 	}
 	switch overlayMedium {
 	case config.NoOverlay:
-		return specutils.GoferMountConf{Lower: lower, Upper: specutils.NoOverlay}, nil
+		conf.Upper, conf.Size = specutils.NoOverlay, ""
 	case config.MemoryOverlay:
-		return specutils.GoferMountConf{Lower: lower, Upper: specutils.MemoryOverlay, Size: overlaySize}, nil
+		conf.Upper = specutils.MemoryOverlay
 	case config.SelfOverlay:
 		mountSrcInfo, err := os.Stat(mountSrc)
 		if err != nil {
 			return specutils.GoferMountConf{}, fmt.Errorf("failed to stat mount %q to see if it were a directory: %v", mountSrc, err)
 		}
+		conf.Upper = specutils.SelfOverlay
 		if !mountSrcInfo.IsDir() {
 			log.Warningf("self filestore is only supported for directory mounts, but mount %q is not a directory, falling back to memory", mountSrc)
-			return specutils.GoferMountConf{Lower: lower, Upper: specutils.MemoryOverlay, Size: overlaySize}, nil
+			conf.Upper = specutils.MemoryOverlay
 		}
-		return specutils.GoferMountConf{Lower: lower, Upper: specutils.SelfOverlay, Size: overlaySize}, nil
 	default:
-		if overlayMedium.IsBackedByAnon() {
-			return specutils.GoferMountConf{Lower: lower, Upper: specutils.AnonOverlay, Size: overlaySize}, nil
+		if !overlayMedium.IsBackedByAnon() {
+			return specutils.GoferMountConf{}, fmt.Errorf("unexpected overlay medium %q", overlayMedium)
 		}
-		return specutils.GoferMountConf{}, fmt.Errorf("unexpected overlay medium %q", overlayMedium)
+		conf.Upper = specutils.AnonOverlay
 	}
+	// The string form of the config separates its fields with colons.
+	if strings.Contains(conf.Size, ":") {
+		return specutils.GoferMountConf{}, fmt.Errorf("invalid overlay size %q", conf.Size)
+	}
+	return conf, nil
 }
 
 // initGoferConfs initializes c.GoferMountConfs with all the gofer configs that
@@ -1350,7 +1355,7 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 	if c.Spec.Root.Readonly {
 		overlayMedium = config.NoOverlay
 	}
-	goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, c.Spec.Root.Path)
+	goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, c.Spec.Root.Path, 0)
 	if err != nil {
 		return err
 	}
@@ -1385,7 +1390,12 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 			}
 			overlaySize = ""
 		}
-		goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, c.Spec.Mounts[i].Source)
+		erofsBackingFileCount := 0
+		if mountType == "erofs" {
+			backingFiles, _ := specutils.SplitErofsDeviceOptions(c.Spec.Mounts[i].Options)
+			erofsBackingFileCount = len(backingFiles)
+		}
+		goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, c.Spec.Mounts[i].Source, erofsBackingFileCount)
 		if err != nil {
 			return err
 		}
@@ -1710,6 +1720,18 @@ func shouldSpawnGofer(spec *specs.Spec, conf *config.Config, goferConfs []specut
 	return shouldCreateDeviceGofer(spec, conf)
 }
 
+// appendErofsMountFiles opens the EROFS image of mount m, followed by the
+// backing files of its extra devices, and appends them to files.
+func appendErofsMountFiles(files *[]*os.File, m specs.Mount) error {
+	backingFiles, _ := specutils.SplitErofsDeviceOptions(m.Options)
+	opened, err := specutils.OpenErofsFiles(m.Source, backingFiles)
+	if err != nil {
+		return err
+	}
+	*files = append(*files, opened...)
+	return nil
+}
+
 // createLisafsSocketPair creates a socket pair for Lisafs communication and
 // appends the sandbox end to sandEnds while donating the gofer end.
 func createLisafsSocketPair(sandEnds *[]*os.File, donations *donation.Agency) error {
@@ -1841,11 +1863,9 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 				continue
 			}
 			if c.GoferMountConfs[cfgIdx].ShouldUseErofs() {
-				f, err := specutils.OpenRegularFile(m.Source)
-				if err != nil {
-					return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
+				if err := appendErofsMountFiles(&ioFiles, m); err != nil {
+					return nil, nil, nil, nil, err
 				}
-				ioFiles = append(ioFiles, f)
 			}
 			cfgIdx++
 		}
@@ -1969,11 +1989,11 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		}()
 	}
 
-	// Count the number of mounts that needs an IO file.
+	// Count the IO files of the mounts.
 	ioFileCount := 0
 	for _, cfg := range c.GoferMountConfs {
 		if cfg.ShouldUseLisafs() || cfg.ShouldUseErofs() {
-			ioFileCount++
+			ioFileCount += 1 + cfg.ErofsBackingFileCount
 		}
 	}
 
@@ -2008,11 +2028,9 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			}
 
 		case c.GoferMountConfs[cfgIdx].ShouldUseErofs():
-			f, err := specutils.OpenRegularFile(m.Source)
-			if err != nil {
-				return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
+			if err := appendErofsMountFiles(&sandEnds, m); err != nil {
+				return nil, nil, nil, nil, err
 			}
-			sandEnds = append(sandEnds, f)
 		}
 		cfgIdx++
 	}

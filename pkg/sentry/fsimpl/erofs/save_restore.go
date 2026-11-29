@@ -33,7 +33,15 @@ func (fs *filesystem) afterLoad(ctx context.Context) {
 	if !ok {
 		panic(fmt.Sprintf("no image FD available for filesystem with unique ID %q, map: %#v", fs.iopts.UniqueID, fdmap))
 	}
-	newImage, err := erofs.OpenImage(os.NewFile(uintptr(fd), "EROFS image file"))
+	backingFiles := make([]*os.File, len(fs.iopts.BackingFileUniqueIDs))
+	for k, id := range fs.iopts.BackingFileUniqueIDs {
+		backingFD, ok := fdmap[id]
+		if !ok {
+			panic(fmt.Sprintf("no FD available for the backing file of extra device %d (unique ID %q) of filesystem with unique ID %q, map: %#v", k+1, id, fs.iopts.UniqueID, fdmap))
+		}
+		backingFiles[k] = os.NewFile(uintptr(backingFD), "EROFS backing file")
+	}
+	newImage, err := erofs.OpenImage(os.NewFile(uintptr(fd), "EROFS image file"), backingFiles)
 	if err != nil {
 		panic(fmt.Sprintf("erofs.OpenImage failed: %v", err))
 	}

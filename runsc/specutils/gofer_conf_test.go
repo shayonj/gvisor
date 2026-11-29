@@ -165,6 +165,8 @@ func TestGoferConfFlags(t *testing.T) {
 		{Lower: Erofs, Upper: MemoryOverlay},
 		{Lower: Erofs, Upper: SelfOverlay},
 		{Lower: Erofs, Upper: AnonOverlay},
+		{Lower: Erofs, Upper: NoOverlay, ErofsBackingFileCount: 2},
+		{Lower: Erofs, Upper: AnonOverlay, Size: "1719", ErofsBackingFileCount: 1},
 	}
 	var got GoferMountConfFlags
 	if err := got.Set(want.String()); err != nil {
@@ -190,6 +192,12 @@ func TestGoferMountConfSetGet(t *testing.T) {
 		s := conf.String()
 		if s != "lisafs:anon" {
 			t.Fatalf("Expected lisafs:anon, got %s", s)
+		}
+	})
+	t.Run("Backing files without EROFS", func(t *testing.T) {
+		conf := GoferMountConf{}
+		if err := conf.Set("lisafs:anon:backing-files=1"); err == nil {
+			t.Fatalf("Expected an error, got %s", conf)
 		}
 	})
 	t.Run("With size", func(t *testing.T) {
@@ -241,6 +249,19 @@ func TestGoferMountConfSetGet(t *testing.T) {
 			t.Errorf("Set(%q) succeeded (%+v), want error", malformed.String(), parsed)
 		}
 	})
+	t.Run("Malformed size cannot inject backing-files", func(t *testing.T) {
+		// Putting backing-files= before size= ensures a colon in Size cannot
+		// smuggle a backing file count across String()/Set().
+		malformed := GoferMountConf{
+			Lower: Erofs,
+			Upper: MemoryOverlay,
+			Size:  "1g:backing-files=1",
+		}
+		var parsed GoferMountConf
+		if err := parsed.Set(malformed.String()); err == nil {
+			t.Errorf("Set(%q) succeeded (%+v), want error", malformed.String(), parsed)
+		}
+	})
 	t.Run("Reuse clears stale fields and error preserves receiver", func(t *testing.T) {
 		conf := GoferMountConf{
 			Lower:            Lisafs,
@@ -278,6 +299,8 @@ func TestGoferMountConfSetGet(t *testing.T) {
 			"lisafs:anon:size=1:size=2",
 			"lisafs:anon:size=:size=2",
 			"lisafs:anon:nodirectfs:size=1g:extra",
+			"erofs:anon:size=1719:backing-files=1",
+			"erofs:none:backing-files=x",
 		} {
 			conf := GoferMountConf{}
 			if err := conf.Set(in); err == nil {

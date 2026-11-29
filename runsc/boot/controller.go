@@ -903,21 +903,25 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error 
 	var opts vfs.MountOptions
 	switch fstype {
 	case erofs.Name:
-		if len(args.FilePayload.Files) != 1 {
-			return fmt.Errorf("exactly one image file must be provided")
+		if len(args.FilePayload.Files) == 0 {
+			return fmt.Errorf("an image file must be provided")
 		}
 
-		imageFD, err := unix.Dup(int(args.FilePayload.Files[0].Fd()))
-		if err != nil {
-			return fmt.Errorf("failed to dup image FD: %v", err)
+		fds := make([]int, 0, len(args.FilePayload.Files))
+		for _, f := range args.FilePayload.Files {
+			fd, err := unix.Dup(int(f.Fd()))
+			if err != nil {
+				return fmt.Errorf("failed to dup EROFS file FD: %w", err)
+			}
+			cu.Add(func() { unix.Close(fd) })
+			fds = append(fds, fd)
 		}
-		cu.Add(func() { unix.Close(imageFD) })
 
 		opts = vfs.MountOptions{
 			ReadOnly: true,
 			GetFilesystemOptions: vfs.GetFilesystemOptions{
 				InternalMount: true,
-				Data:          fmt.Sprintf("ifd=%d", imageFD),
+				Data:          erofsMountData(fds[0], fds[1:]),
 			},
 		}
 
@@ -935,7 +939,8 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error 
 		Path:  fspath.Parse(dest),
 	}
 
-	// EROFS consumes the image FD even if mounting fails.
+	// EROFS consumes the FDs that well-formed mount options name, even if
+	// mounting fails.
 	cu.Release()
 	if _, err := t.Kernel().VFS().MountAt(ctx, t.Credentials(), source, &pop, fstype, &opts); err != nil {
 		return err

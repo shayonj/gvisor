@@ -5536,6 +5536,8 @@ type erofsImageInfo struct {
 	name    string
 	options string
 	path    string
+	// backingFiles are the backing files of the image's extra devices.
+	backingFiles []string
 }
 
 // erofsTestEnv holds the environment details for EROFS tests.
@@ -5646,6 +5648,19 @@ find $dir -type l -o -type f | sort | xargs cat | md5sum`), 0755); err != nil {
 			path:    imagePath,
 		})
 	}
+	extraDeviceDir := filepath.Join(testDir, "extra-device")
+	if err := os.Mkdir(extraDeviceDir, 0755); err != nil {
+		return nil, nil, fmt.Errorf("os.Mkdir() failed: %v", err)
+	}
+	image, backingFile, err := createExtraDeviceEROFS(extraDeviceDir, sourceDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error creating EROFS image: %v", err)
+	}
+	resultImages = append(resultImages, erofsImageInfo{
+		name:         "extra-device",
+		path:         image,
+		backingFiles: []string{backingFile},
+	})
 
 	return &erofsTestEnv{
 		scriptFile: scriptFile,
@@ -5700,7 +5715,7 @@ func TestMountEROFS(t *testing.T) {
 	targetDir := "/mnt"
 	for _, i := range env.images {
 		// Mount the EROFS image in the container.
-		if err := c.Sandbox.Mount(c.ID, erofs.Name, i.path, targetDir); err != nil {
+		if err := c.Sandbox.Mount(c.ID, erofs.Name, i.path, targetDir, i.backingFiles); err != nil {
 			t.Fatalf("error mounting EROFS image %q at %q, err: %v", i.path, targetDir, err)
 		}
 
@@ -5739,11 +5754,15 @@ func TestMountEROFSConfig(t *testing.T) {
 			spec, conf := sleepSpecConf(t)
 
 			// Add EROFS mount to spec.
+			options := []string{"ro"}
+			for _, f := range i.backingFiles {
+				options = append(options, "device="+f)
+			}
 			spec.Mounts = append(spec.Mounts, specs.Mount{
 				Source:      i.path,
 				Destination: targetDir,
 				Type:        erofs.Name,
-				Options:     []string{"ro"},
+				Options:     options,
 			})
 
 			_, bundleDir, cleanupContainer, err := testutil.SetupContainer(spec, conf)
@@ -5849,8 +5868,13 @@ func TestRootfsEROFS(t *testing.T) {
 		t.Fatalf("failed to create EROFS rootfs image: %v", err)
 	}
 
+	image, backingFile, err := createExtraDeviceEROFS(testDir, rootfsDir)
+	if err != nil {
+		t.Fatalf("failed to create EROFS image with an extra device: %v", err)
+	}
+
 	// Create the spec and set the EROFS rootfs annotations.
-	spec := testutil.NewSpecWithArgs("/busybox", "grep", "/ / ro - erofs", "/proc/self/mountinfo")
+	spec := testutil.NewSpecWithArgs()
 	spec.Root.Path = rootfsDir
 	if spec.Annotations == nil {
 		spec.Annotations = make(map[string]string)
@@ -5892,8 +5916,30 @@ func TestRootfsEROFS(t *testing.T) {
 				Options:     []string{"ro"},
 			},
 		},
+
+		// Case 4: EROFS rootfs with two EROFS mounts, the first with a
+		// backing file, whose FD must come between the two images'.
+		{
+			{
+				Type:        erofs.Name,
+				Destination: "/data",
+				Source:      image,
+				Options:     []string{"ro", "device=" + backingFile},
+			},
+			{
+				Type:        erofs.Name,
+				Destination: "/tmp",
+				Source:      rootfsImage,
+				Options:     []string{"ro"},
+			},
+		},
 	} {
 		spec.Mounts = mounts
+		cmd := "/busybox grep '/ / ro - erofs' /proc/self/mountinfo"
+		if len(mounts) != 0 && mounts[0].Destination == "/data" {
+			cmd += " && /data/busybox true"
+		}
+		spec.Process.Args = []string{"/busybox", "sh", "-c", cmd}
 
 		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
 		if err != nil {
@@ -5916,6 +5962,36 @@ func TestRootfsEROFS(t *testing.T) {
 			t.Errorf("got exit status %v want %v", ws.ExitStatus(), 0)
 		}
 	}
+}
+
+// TestGoferConfEROFS checks that the gofer mount config of an EROFS mount
+// states its backing file count, and that an overlay size can't change the
+// count in the config's string form.
+func TestGoferConfEROFS(t *testing.T) {
+	conf, err := createGoferConf(config.MemoryOverlay, "1g", "erofs", "", 2)
+	if err != nil || conf.String() != "erofs:memory:backing-files=2:size=1g" {
+		t.Errorf("createGoferConf() = %v, %v, want erofs:memory:backing-files=2:size=1g", conf, err)
+	}
+	if conf, err := createGoferConf(config.MemoryOverlay, "1g:backing-files=2", "erofs", "", 0); err == nil {
+		t.Errorf("createGoferConf() with an overlay size containing ':' = %v, want error", conf)
+	}
+}
+
+// createExtraDeviceEROFS creates an EROFS image of src in dir whose regular
+// file data is on an extra device, and returns the image and the device's
+// backing file.
+func createExtraDeviceEROFS(dir, src string) (string, string, error) {
+	image := filepath.Join(dir, "image.erofs")
+	backingFile := filepath.Join(dir, "blob.img")
+	// With --blobdev, erofs-utils 1.4 writes the chunks' device IDs into block
+	// map entries instead of their block addresses, so force chunk indexes.
+	if err := createImageEROFS(image, src, "--chunksize=65536", "-E force-chunk-indexes", "--blobdev="+backingFile); err != nil {
+		return "", "", err
+	}
+	if fi, err := os.Stat(backingFile); err != nil || fi.Size() == 0 {
+		return "", "", fmt.Errorf("mkfs.erofs left no file data in %q: %v", backingFile, err)
+	}
+	return image, backingFile, nil
 }
 
 // TestLookupEROFS reads the files in EROFS images, which contain some random files,
@@ -6007,7 +6083,7 @@ func TestLookupEROFS(t *testing.T) {
 		}
 
 		// Mount the EROFS image in the container.
-		if err := c.Sandbox.Mount(c.ID, erofs.Name, imageFile, targetDir); err != nil {
+		if err := c.Sandbox.Mount(c.ID, erofs.Name, imageFile, targetDir, nil); err != nil {
 			t.Fatalf("error mounting EROFS image %q at %q, err: %v", imageFile, targetDir, err)
 		}
 

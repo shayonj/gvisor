@@ -90,10 +90,12 @@ go_test(
     embed = [":erofs"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/erofs",
         "//pkg/fspath",
         "//pkg/hostarch",
         "//pkg/safemem",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/memmap",

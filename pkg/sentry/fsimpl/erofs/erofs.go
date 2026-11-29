@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -57,6 +58,11 @@ const Name = "erofs"
 // Mount option names for EROFS.
 const (
 	moptImageFD = "ifd"
+
+	// moptBackingFDs lists the host FDs of the backing files of the image's
+	// extra devices, in device table order, separated by colons. It is the
+	// FD form of Linux's device= option.
+	moptBackingFDs = "backingfds"
 )
 
 // FilesystemType implements vfs.FilesystemType.
@@ -85,8 +91,9 @@ type filesystem struct {
 	// image is the EROFS image. image is immutable.
 	image *erofs.Image
 
-	// mf implements memmap.File for this image.
-	mf imageMemmapFile
+	// memmapFiles holds a memmap.File for each file of this image, indexed
+	// by erofs.Extent.FileIndex. memmapFiles is immutable.
+	memmapFiles []imageMemmapFile
 
 	// memoryFile is the application memory file. memoryFile is immutable.
 	memoryFile *pgalloc.MemoryFile `state:"nosave"`
@@ -95,7 +102,8 @@ type filesystem struct {
 	zeroPage memmap.FileRange
 
 	// useReadForIO indicates that file I/O should be driven by read syscalls
-	// from the image file descriptor instead of the image mapping.
+	// from the host FDs of the image file and backing files instead of their
+	// mappings.
 	// useReadForIO is immutable.
 	useReadForIO bool
 
@@ -127,6 +135,11 @@ type InternalFilesystemOptions struct {
 	// If UniqueID is non-empty, it is used to reassociate the filesystem with
 	// a new image FD during restoration from checkpoint.
 	UniqueID checkpoint.ResourceID
+
+	// BackingFileUniqueIDs reassociate the filesystem with new FDs of the backing
+	// files of its extra devices, in device table order, during restoration
+	// from checkpoint.
+	BackingFileUniqueIDs []checkpoint.ResourceID
 }
 
 // Name implements vfs.FilesystemType.Name.
@@ -148,11 +161,14 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if err != nil {
 		return nil, nil, err
 	}
-
-	f := os.NewFile(uintptr(fd), "EROFS image file")
-	image, err := erofs.OpenImage(f)
+	backingFDs, err := getBackingFDsFromMountOptionsMap(ctx, mopts)
 	if err != nil {
-		f.Close()
+		unix.Close(fd)
+		return nil, nil, err
+	}
+
+	image, err := openImage(fd, backingFDs)
+	if err != nil {
 		return nil, nil, err
 	}
 	imageCu := cleanup.Make(func() { image.Close() })
@@ -164,10 +180,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, linuxerr.EINVAL
 	}
 
-	useReadForIO, err := shouldUseReadForIO(ctx, fd)
-	if err != nil {
-		return nil, nil, err
-	}
+	useReadForIO := shouldUseReadForIO(ctx, fd, backingFDs)
 
 	memoryFile := pgalloc.MemoryFileFromContext(ctx)
 	if memoryFile == nil {
@@ -187,7 +200,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		memoryFile:        memoryFile,
 		devMinor:          devMinor,
 		useReadForIO:      useReadForIO,
-		mf:                imageMemmapFile{image: image},
+		memmapFiles:       newMemmapFiles(image),
 		maxCachedDentries: defaultMaxCachedDentries,
 	}
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
@@ -235,17 +248,74 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 	return ifd, nil
 }
 
-func shouldUseReadForIO(ctx context.Context, imageFD int) (bool, error) {
-	var st unix.Statfs_t
-	if err := unix.Fstatfs(imageFD, &st); err != nil {
-		// Detection is best-effort; fall back to reading via the mapping.
-		ctx.Warningf("erofs.shouldUseReadForIO: fstatfs failed, defaulting to using mmap for reads: %v", err)
-		return false, nil
+// getBackingFDsFromMountOptionsMap returns the FDs of the backing files of the
+// image's extra devices, if any.
+func getBackingFDsFromMountOptionsMap(ctx context.Context, mopts map[string]string) ([]int, error) {
+	backingFDsStr, ok := mopts[moptBackingFDs]
+	if !ok {
+		return nil, nil
 	}
-	// Use read syscalls when the EROFS image file lives on FUSE filesystem.
-	// This avoids faulting the mapping in page by page and turning a large
-	// read into many small, largely serialized requests to the FUSE server.
-	return st.Type == linux.FUSE_SUPER_MAGIC, nil
+	delete(mopts, moptBackingFDs)
+
+	backingFDStrs := strings.Split(backingFDsStr, ":")
+	backingFDs := make([]int, 0, len(backingFDStrs))
+	for _, backingFDStr := range backingFDStrs {
+		backingFD, err := strconv.Atoi(backingFDStr)
+		if err != nil {
+			ctx.Warningf("erofs.getBackingFDsFromMountOptionsMap: invalid backing file FD: %s=%s", moptBackingFDs, backingFDsStr)
+			return nil, linuxerr.EINVAL
+		}
+		backingFDs = append(backingFDs, backingFD)
+	}
+	return backingFDs, nil
+}
+
+// openImage opens the image with host FD fd, whose extra devices have backing
+// files with host FDs backingFDs. It takes ownership of all of the FDs, even on
+// failure.
+func openImage(fd int, backingFDs []int) (*erofs.Image, error) {
+	src := os.NewFile(uintptr(fd), "EROFS image file")
+	backingFiles := make([]*os.File, 0, len(backingFDs))
+	for _, backingFD := range backingFDs {
+		backingFiles = append(backingFiles, os.NewFile(uintptr(backingFD), "EROFS backing file"))
+	}
+	image, err := erofs.OpenImage(src, backingFiles)
+	if err != nil {
+		src.Close()
+		for _, f := range backingFiles {
+			f.Close()
+		}
+		return nil, err
+	}
+	return image, nil
+}
+
+// shouldUseReadForIO reports whether file I/O should read from the host FDs of
+// the image file and backing files instead of their mappings. Faulting a
+// FUSE-backed mapping in page by page turns a large read into many small,
+// largely serialized FUSE requests. useReadForIO is per filesystem, so any file
+// on FUSE switches all of them.
+func shouldUseReadForIO(ctx context.Context, imageFD int, backingFDs []int) bool {
+	if onFUSE(ctx, imageFD) {
+		return true
+	}
+	for _, fd := range backingFDs {
+		if onFUSE(ctx, fd) {
+			return true
+		}
+	}
+	return false
+}
+
+// onFUSE reports whether the host file fd is on a FUSE filesystem.
+func onFUSE(ctx context.Context, fd int) bool {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(fd, &st); err != nil {
+		// Detection is best-effort; fall back to reading via the mapping.
+		ctx.Warningf("erofs.onFUSE: fstatfs failed, treating the file as not on FUSE: %v", err)
+		return false
+	}
+	return st.Type == linux.FUSE_SUPER_MAGIC
 }
 
 // Release implements vfs.FilesystemImpl.Release.
@@ -367,7 +437,8 @@ type inode struct {
 
 	// inlineTail is the range of fs.memoryFile that holds a copy of the
 	// file's tail-packed inline data, or an empty range until the tail is
-	// first mapped. Translations of other file data are into fs.mf.
+	// first mapped. Translations of other file data are into
+	// fs.memmapFiles.
 	// +checklocks:inlineTailMu
 	inlineTail memmap.FileRange
 

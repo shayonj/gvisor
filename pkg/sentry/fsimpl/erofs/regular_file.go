@@ -88,10 +88,10 @@ func (r *regularFileReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 		case !e.Mapped:
 			n, err = safemem.ZeroSeq(dst)
 		case r.inode.fs.useReadForIO:
-			n, err = hostfd.Preadv2(int32(r.inode.fs.image.FD()), dst, int64(e.ImageOff+within), 0 /* flags */)
+			n, err = hostfd.Preadv2(int32(r.inode.fs.image.FileFD(e.FileIndex)), dst, int64(e.FileOff+within), 0 /* flags */)
 		default:
 			var data []byte
-			if data, err = r.inode.fs.image.BytesAt(e.ImageOff+within, dst.NumBytes()); err == nil {
+			if data, err = r.inode.fs.image.FileBytesAt(e.FileIndex, e.FileOff+within, dst.NumBytes()); err == nil {
 				n, err = safemem.CopySeq(dst, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)))
 			}
 		}
@@ -215,10 +215,10 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 		}
 		t := memmap.Translation{
 			Source: memmap.MappableRange{Start: max(e.Off, optional.Start), End: min(e.Off+e.Length, optional.End)},
-			File:   &i.fs.mf,
+			File:   &i.fs.memmapFiles[e.FileIndex],
 			Perms:  hostarch.ReadExecute,
 		}
-		start := e.ImageOff
+		start := e.FileOff
 		if e.Inline {
 			fr, err := i.inlineTailPages(ctx, e)
 			if err != nil {
@@ -246,7 +246,7 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 	if i.inlineTail.Length() != 0 {
 		return i.inlineTail, nil
 	}
-	data, err := i.fs.image.BytesAt(e.ImageOff, e.Length)
+	data, err := i.fs.image.FileBytesAt(e.FileIndex, e.FileOff, e.Length)
 	if err != nil {
 		return memmap.FileRange{}, err
 	}
@@ -275,12 +275,27 @@ func (i *inode) InvalidateUnsavable(ctx context.Context) error {
 	return nil
 }
 
+// imageMemmapFile implements memmap.File for one file of an image.
+//
 // +stateify savable
 type imageMemmapFile struct {
 	memmap.DefaultMemoryType
 	memmap.NoBufferedIOFallback
 
 	image *erofs.Image
+
+	// fileIndex is the file of image that this maps, as in
+	// erofs.Extent.FileIndex.
+	fileIndex uint16
+}
+
+// newMemmapFiles returns a memmap.File for each file of image.
+func newMemmapFiles(image *erofs.Image) []imageMemmapFile {
+	mfs := make([]imageMemmapFile, image.NumFiles())
+	for k := range mfs {
+		mfs[k] = imageMemmapFile{image: image, fileIndex: uint16(k)}
+	}
+	return mfs
 }
 
 // IncRef implements memmap.File.IncRef.
@@ -294,7 +309,7 @@ func (mf *imageMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.AccessTy
 	if at.Write {
 		return safemem.BlockSeq{}, &memmap.BusError{Err: linuxerr.EROFS}
 	}
-	bytes, err := mf.image.BytesAt(fr.Start, fr.Length())
+	bytes, err := mf.image.FileBytesAt(mf.fileIndex, fr.Start, fr.Length())
 	if err != nil {
 		return safemem.BlockSeq{}, &memmap.BusError{Err: err}
 	}
@@ -308,5 +323,5 @@ func (mf *imageMemmapFile) DataFD(fr memmap.FileRange) (int, error) {
 
 // FD implements memmap.File.FD.
 func (mf *imageMemmapFile) FD() int {
-	return mf.image.FD()
+	return mf.image.FileFD(mf.fileIndex)
 }

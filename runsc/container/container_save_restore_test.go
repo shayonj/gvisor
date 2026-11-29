@@ -1540,11 +1540,17 @@ func TestCheckpointRestoreEROFS(t *testing.T) {
 	// Skip this test if mkfs.erofs or busybox are not available.
 	skipIfNotAvailable(t, "mkfs.erofs", "busybox")
 
-	for _, tc := range []struct{ name, options string }{
+	for _, tc := range []struct {
+		name, options string
+		// extraDevice also mounts the rootfs at /data from an image whose file
+		// data is on an extra device.
+		extraDevice bool
+	}{
 		{name: "flat", options: "-E noinline_data"},
 		{name: "inline"},
 		{name: "chunk-blockmap", options: "--chunksize=8192 -E force-inode-blockmap"},
 		{name: "chunk-indexes", options: "--chunksize=8192 -E force-chunk-indexes"},
+		{name: "extra-device", extraDevice: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testDir, err := os.MkdirTemp(testutil.TmpDir(), "erofs_checkpoint_restore_test_")
@@ -1557,12 +1563,25 @@ func TestCheckpointRestoreEROFS(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to create EROFS rootfs image: %v", err)
 			}
+			var dataMount []specs.Mount
+			binary := "/busybox"
+			if tc.extraDevice {
+				image, backingFile, err := createExtraDeviceEROFS(testDir, rootfsDir)
+				if err != nil {
+					t.Fatalf("failed to create EROFS image with an extra device: %v", err)
+				}
+				dataMount = []specs.Mount{{Source: image, Destination: "/data", Type: erofs.Name, Options: []string{"ro", "device=" + backingFile}}}
+				binary = "/data/busybox"
+			}
 
 			// Skip overlay because test requires writing to host file.
 			for name, conf := range configs(t, true /* noOverlay */) {
 				t.Run(name, func(t *testing.T) {
 					testCheckpointRestore(t, conf, statefile.CompressionLevelDefault, func(script string) *specs.Spec {
-						spec := testutil.NewSpecWithArgs("/busybox", "sh", "-c", script)
+						spec := testutil.NewSpecWithArgs(binary, "sh", "-c", script)
+						// The bind mount of the test's TmpDir follows the
+						// EROFS mount, so a wrong FD order fails.
+						spec.Mounts = append(dataMount, spec.Mounts...)
 						spec.Root = &specs.Root{
 							Path:     rootfsDir,
 							Readonly: false,
@@ -1580,8 +1599,8 @@ func TestCheckpointRestoreEROFS(t *testing.T) {
 						spec.Annotations[sentryapi.RootfsPrefix+"overlay"] = config.MemoryOverlay.String()
 						return spec
 					}, func(c *Container) {
-						if out, err := executeCombinedOutput(conf, c, nil, "/busybox", "true"); err != nil {
-							t.Errorf("exec /busybox true after restore: %v, out: %s", err, out)
+						if out, err := executeCombinedOutput(conf, c, nil, binary, "true"); err != nil {
+							t.Errorf("exec %s true after restore: %v, out: %s", binary, err, out)
 						}
 					})
 				})

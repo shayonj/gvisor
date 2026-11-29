@@ -320,7 +320,8 @@ type Args struct {
 
 	// IOFiles is the list of image files and/or socket files that connect to
 	// a gofer endpoint for the mount points using Gofers. They must be in the
-	// same order as mounts appear in the spec.
+	// same order as mounts appear in the spec. Each EROFS image is followed by
+	// the backing files of its extra devices in device table order.
 	IOFiles []*os.File
 
 	// File that connects to a gofer endpoint for a device mount point at /dev.
@@ -3490,15 +3491,15 @@ func (s *Sandbox) DrainDentryCache(cid, path string) error {
 	return s.call(sentryapi.ContMgrDrainDentryCache, &args, nil)
 }
 
-// Mount mounts a filesystem in a container.
-func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
+// Mount mounts a filesystem in a container. For EROFS, erofsBackingFiles are
+// the backing files of the image's extra devices in device table order.
+func (s *Sandbox) Mount(cid, fstype, src, dest string, erofsBackingFiles []string) error {
 	var files []*os.File
 	switch fstype {
 	case "erofs":
-		if imageFile, err := specutils.OpenRegularFile(src); err != nil {
-			return fmt.Errorf("opening %s: %v", src, err)
-		} else {
-			files = append(files, imageFile)
+		var err error
+		if files, err = specutils.OpenErofsFiles(src, erofsBackingFiles); err != nil {
+			return err
 		}
 
 	default:

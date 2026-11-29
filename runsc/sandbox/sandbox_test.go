@@ -719,7 +719,7 @@ func TestMountDirectory(t *testing.T) {
 	if err := os.WriteFile(image, nil, 0644); err != nil {
 		t.Fatalf("os.WriteFile(%q) failed: %v", image, err)
 	}
-	if err := s.Mount("cid", "erofs", image, "/mnt"); err != nil {
+	if err := s.Mount("cid", "erofs", image, "/mnt", nil); err != nil {
 		t.Fatalf("Mount(%q) failed: %v", image, err)
 	}
 	select {
@@ -732,7 +732,7 @@ func TestMountDirectory(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	err = s.Mount("cid", "erofs", dir, "/mnt")
+	err = s.Mount("cid", "erofs", dir, "/mnt", nil)
 	if want := "not a regular file"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("Mount(%q) = %v, want an error containing %q", dir, err, want)
 	}
