@@ -115,11 +115,21 @@ type graphDecodeState struct {
 	itabCache  itabCache
 	shapeCache [128]traversalKey
 
-	// valueScratch holds storage for values loaded by Source.LoadValueTo,
-	// by type.
-	valueScratch map[*typeInfo]unsafe.Pointer
+	// valueScratch holds reusable scratch storage for values loaded by
+	// Source.LoadValueTo, direct-mapped by typeInfo.id.
+	valueScratch [typeCacheSize]valueScratchEntry
 
 	stats graphStats
+}
+
+// valueScratchEntry caches a single reusable allocation for LoadValueTo.
+type valueScratchEntry struct {
+	ti *typeInfo
+	p  unsafe.Pointer
+}
+
+func (ds *graphDecodeState) valueScratchSlot(ti *typeInfo) *valueScratchEntry {
+	return &ds.valueScratch[uint32(ti.id)%typeCacheSize]
 }
 
 // graphDecodeStatePool holds decodeStates for reuse.

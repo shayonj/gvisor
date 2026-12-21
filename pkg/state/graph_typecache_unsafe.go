@@ -23,10 +23,12 @@ import (
 )
 
 // typeCacheSize is the number of entries in direct-mapped per-stream caches.
-// A power of two compiles modulo indexing to a bitmask; 256 covers the active
-// dynamic interface types in a Sentry checkpoint (typed struct fields use
-// per-slot caches instead) while keeping typeCache (4 KiB) and itabCache
-// (6 KiB) small enough to fit in L1 cache and zero cheaply per stream.
+// A power of two compiles modulo indexing to a bitmask; 256 entries keep
+// collisions infrequent among the active dynamic interface and LoadValueTo
+// types in a Sentry checkpoint (typed struct fields use per-slot caches
+// instead) while keeping typeCache (4 KiB), itabCache (6 KiB), and
+// valueScratch (4 KiB) small enough to fit in L1 cache and zero cheaply per
+// stream.
 const typeCacheSize = 256
 
 type typeCacheEntry struct {
