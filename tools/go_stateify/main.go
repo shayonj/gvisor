@@ -535,8 +535,17 @@ func main() {
 						typeName:   ts.Name.Name,
 						methodName: "afterLoad",
 					}]
-					if !hasAfterLoad && generateSaverLoader {
-						fmt.Fprintf(outputFile, "func (%s *%s) afterLoad(context.Context) {}\n\n", recv, ts.Name.Name)
+					_, hasNeedAfterLoad := simpleMethods[method{
+						typeName:   ts.Name.Name,
+						methodName: "needAfterLoad",
+					}]
+					if generateSaverLoader {
+						if hasNeedAfterLoad && !hasAfterLoad {
+							log.Fatalf("type %s defines needAfterLoad without afterLoad", ts.Name.Name)
+						}
+						if !hasAfterLoad {
+							fmt.Fprintf(outputFile, "func (%s *%s) afterLoad(context.Context) {}\n\n", recv, ts.Name.Name)
+						}
 					}
 
 					// Generate the load method.
@@ -552,7 +561,16 @@ func main() {
 							// AfterLoad is called, the object encodes a dependency on
 							// referred objects (i.e. fields). This means that afterLoad
 							// will not be called until the other afterLoads are called.
-							fmt.Fprintf(outputFile, "	stateSourceObject.AfterLoadTo(%s)\n", recv)
+							if hasNeedAfterLoad {
+								// needAfterLoad may run before pointed-to objects and value
+								// fields are loaded, and during PrintGraph, so it must have
+								// no side effects and read only direct fields or global state.
+								fmt.Fprintf(outputFile, "	if %s.needAfterLoad() {\n", recv)
+								fmt.Fprintf(outputFile, "		stateSourceObject.AfterLoadTo(%s)\n", recv)
+								fmt.Fprintf(outputFile, "	}\n")
+							} else {
+								fmt.Fprintf(outputFile, "	stateSourceObject.AfterLoadTo(%s)\n", recv)
+							}
 						}
 						fmt.Fprintf(outputFile, "}\n\n")
 

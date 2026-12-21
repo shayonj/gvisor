@@ -1,8 +1,20 @@
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
+)
+
+go_template_instance(
+    name = "test_refs",
+    out = "test_refs.go",
+    package = "tests",
+    prefix = "test",
+    template = "//pkg/refs:refs_template",
+    types = {
+        "T": "refCountedStruct",
+    },
 )
 
 go_library(
@@ -16,10 +28,13 @@ go_library(
         "map.go",
         "register.go",
         "struct.go",
+        "test_refs.go",
         "tests.go",
         "zero_sized.go",
     ],
     deps = [
+        "//pkg/atomicbitops",
+        "//pkg/refs",
         "//pkg/state",
         "//pkg/state/pretty",
     ],
@@ -48,6 +63,7 @@ go_test(
     ],
     embed = [":tests"],
     deps = [
+        "//pkg/refs",
         "//pkg/state",
         "//pkg/state/pretty",
         "//pkg/state/wire",

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/state"
 )
 
@@ -44,6 +45,8 @@ func TestLoadHooks(t *testing.T) {
 			{res: "a", ref: &valueLoadStruct{v: 10}, ready: true, refSet: true},
 			{res: "b", ref: &valueLoadStruct{v: 20}, ready: true, refSet: true},
 		}},
+		&conditionalAfterLoadStruct{want: false},
+		&conditionalAfterLoadStruct{want: true, called: true},
 	})
 }
 
@@ -118,4 +121,46 @@ func checkDependencyCycle[T any](t *testing.T, root *T) {
 	if _, err := state.Load(t.Context(), &saved, &restored); err == nil || !strings.Contains(err.Error(), "dependency cycle:") {
 		t.Fatalf("Load = %v, want a dependency cycle diagnostic", err)
 	}
+}
+
+func TestRefsAfterLoadLeakCheck(t *testing.T) {
+	prevMode := refs.GetLeakMode()
+	t.Cleanup(func() { refs.SetLeakMode(prevMode) })
+	refs.SetLeakMode(refs.LeaksPanic)
+
+	runWithBothEngines(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			initRefs bool
+			wantRefs int64
+		}{
+			{name: "live", initRefs: true, wantRefs: 1},
+			{name: "zero", initRefs: false, wantRefs: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				orig := &refCountedStruct{}
+				if tc.initRefs {
+					orig.InitRefs()
+				}
+				var buf bytes.Buffer
+				if _, err := state.Save(t.Context(), &buf, &orig); err != nil {
+					t.Fatalf("Save failed: %v", err)
+				}
+				if tc.initRefs {
+					orig.DecRef(nil)
+				}
+				var got *refCountedStruct
+				if _, err := state.Load(t.Context(), bytes.NewReader(buf.Bytes()), &got); err != nil {
+					t.Fatalf("Load failed: %v", err)
+				}
+				if got.ReadRefs() != tc.wantRefs {
+					t.Fatalf("ReadRefs() = %d, want %d", got.ReadRefs(), tc.wantRefs)
+				}
+				if tc.initRefs {
+					got.DecRef(nil)
+				}
+				refs.DoRepeatedLeakCheck()
+			})
+		}
+	})
 }

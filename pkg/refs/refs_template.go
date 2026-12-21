@@ -157,8 +157,12 @@ func (r *Refs) DecRef(destroy func()) {
 	}
 }
 
+// needAfterLoad returns true if afterLoad must register r with the leak
+// checker.
+func (r *Refs) needAfterLoad() bool {
+	return refs.LeakCheckEnabled() && r.ReadRefs() > 0
+}
+
 func (r *Refs) afterLoad(context.Context) {
-	if r.ReadRefs() > 0 {
-		refs.Register(r)
-	}
+	refs.Register(r)
 }

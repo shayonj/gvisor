@@ -128,3 +128,22 @@ func (h *sliceValueHolder) loadItems(_ context.Context, items []sliceValueElem) 
 	}
 	h.items = append([]sliceValueElem(nil), items...)
 }
+
+// +stateify savable
+type conditionalAfterLoadStruct struct {
+	want   bool
+	called bool `state:"nosave"`
+}
+
+func (c *conditionalAfterLoadStruct) needAfterLoad() bool {
+	return c.want
+}
+
+func (c *conditionalAfterLoadStruct) afterLoad(context.Context) {
+	c.called = true
+}
+
+// +stateify savable
+type refCountedStruct struct {
+	testRefs
+}
