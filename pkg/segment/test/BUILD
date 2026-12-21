@@ -47,6 +47,35 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "uint64_range",
+    out = "uint64_range.go",
+    package = "segment",
+    prefix = "uint64",
+    template = "//pkg/segment:generic_range",
+    types = {
+        "T": "uint64",
+    },
+)
+
+go_template_instance(
+    name = "uint64_gap_set",
+    out = "uint64_gap_set.go",
+    consts = {
+        "minDegree": "10",
+        "trackGaps": "1",
+    },
+    package = "segment",
+    prefix = "uint64Gap",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "uint64",
+        "Range": "uint64Range",
+        "Value": "int",
+        "Functions": "uint64GapSetFunctions",
+    },
+)
+
 go_library(
     name = "segment",
     testonly = 1,
@@ -55,6 +84,8 @@ go_library(
         "int_range.go",
         "int_set.go",
         "set_functions.go",
+        "uint64_gap_set.go",
+        "uint64_range.go",
     ],
     deps = [
         "//pkg/state",

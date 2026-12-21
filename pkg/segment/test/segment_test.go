@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -655,6 +656,346 @@ func TestMutateRange(t *testing.T) {
 	}
 }
 
+func TestImportSliceInvalid(t *testing.T) {
+	var nonEmpty Set
+	nonEmpty.InsertWithoutMergingRange(Range{Start: 0, End: 10}, 1)
+	for _, in := range [][]FlatSegment{nil, {{Start: 20, End: 30, Value: 2}}} {
+		if err := nonEmpty.ImportSlice(in); err == nil {
+			t.Fatalf("ImportSlice(%v) into non-empty Set succeeded, want error", in)
+		}
+	}
+	if got, want := nonEmpty.ExportSlice(), []FlatSegment{{Start: 0, End: 10, Value: 1}}; !slices.Equal(got, want) {
+		t.Fatalf("non-empty Set modified on error: got %v, want %v", got, want)
+	}
+
+	minKey := gapSetFunctions{}.MinKey()
+	maxKey := gapSetFunctions{}.MaxKey()
+	for _, tc := range []struct {
+		name    string
+		fs      []gapFlatSegment
+		wantErr string
+	}{
+		{name: "zero_length", fs: []gapFlatSegment{{Start: 10, End: 10, Value: 1}}, wantErr: "invalid segment range"},
+		{name: "inverted", fs: []gapFlatSegment{{Start: 20, End: 10, Value: 1}}, wantErr: "invalid segment range"},
+		{name: "below_min_key", fs: []gapFlatSegment{{Start: minKey - 1, End: 5, Value: 1}}, wantErr: "out of bounds"},
+		{name: "above_max_key", fs: []gapFlatSegment{{Start: 10, End: maxKey + 1, Value: 1}}, wantErr: "out of bounds"},
+		{name: "overlapping", fs: []gapFlatSegment{{Start: 0, End: 10, Value: 1}, {Start: 5, End: 15, Value: 2}}, wantErr: "overlaps"},
+		{name: "unsorted", fs: []gapFlatSegment{{Start: 0, End: 10, Value: 1}, {Start: 20, End: 30, Value: 2}, {Start: 10, End: 20, Value: 3}}, wantErr: "overlaps"},
+		{name: "invalid_after_valid_prefix", fs: []gapFlatSegment{{Start: 0, End: 10, Value: 1}, {Start: 10, End: 20, Value: 2}, {Start: 30, End: 25, Value: 3}}, wantErr: "invalid segment range"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gs gapSet
+			if err := gs.ImportSlice(tc.fs); err == nil {
+				t.Fatalf("ImportSlice(%v) succeeded, want error containing %q", tc.fs, tc.wantErr)
+			} else if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ImportSlice(%v) error = %q, want substring %q", tc.fs, err, tc.wantErr)
+			}
+			if !gs.IsEmpty() {
+				t.Fatalf("gapSet mutated on ImportSlice error: %v", &gs)
+			}
+		})
+	}
+
+	var signed Set
+	if err := signed.ImportSlice([]FlatSegment{{Start: -10, End: setFunctions{}.MaxKey(), Value: 1}}); err == nil || !signed.IsEmpty() {
+		t.Fatalf("signed length overflow: err=%v empty=%t, want error and empty", err, signed.IsEmpty())
+	}
+}
+
+func TestImportSliceReimportAfterDrain(t *testing.T) {
+	var drained Set
+	var drainedGap gapSet
+	for i := 0; i < 64; i++ {
+		drained.InsertWithoutMergingRange(Range{Start: 2 * i, End: 2*i + 1}, i)
+		drainedGap.InsertWithoutMergingRange(Range{Start: 2 * i, End: 2*i + 1}, i)
+	}
+	for seg := drained.FirstSegment(); seg.Ok(); seg = drained.Remove(seg).NextSegment() {
+	}
+	for seg := drainedGap.FirstSegment(); seg.Ok(); seg = drainedGap.Remove(seg).NextSegment() {
+	}
+	reimport := make([]FlatSegment, 36)
+	reimportGap := make([]gapFlatSegment, 36)
+	for i := range reimport {
+		reimport[i] = FlatSegment{Start: 4 * i, End: 4*i + 2, Value: i + 1}
+		reimportGap[i] = gapFlatSegment{Start: 4 * i, End: 4*i + 2, Value: i + 1}
+	}
+	if err := drained.ImportSlice(reimport); err != nil {
+		t.Fatalf("Set.ImportSlice after Remove drain failed: %v", err)
+	}
+	if err := drained.checkBTreeInvariants(); err != nil {
+		t.Fatalf("reimported Set B-tree invariant failed: %v", err)
+	}
+	if got := drained.ExportSlice(); !slices.Equal(got, reimport) {
+		t.Fatalf("reimported Set mismatch: got %v, want %v", got, reimport)
+	}
+	if err := drainedGap.ImportSlice(reimportGap); err != nil {
+		t.Fatalf("gapSet.ImportSlice after Remove drain failed: %v", err)
+	}
+	if err := drainedGap.checkBTreeInvariants(); err != nil {
+		t.Fatalf("reimported gapSet invariant failed: %v", err)
+	}
+	if got := drainedGap.ExportSlice(); !slices.Equal(got, reimportGap) {
+		t.Fatalf("reimported gapSet mismatch: got %v, want %v", got, reimportGap)
+	}
+}
+
+func TestImportSliceGapBoundaries(t *testing.T) {
+	minKey := gapSetFunctions{}.MinKey()
+	maxKey := gapSetFunctions{}.MaxKey()
+	var boundary gapSet
+	if err := boundary.ImportSlice([]gapFlatSegment{
+		{Start: minKey, End: minKey + 10, Value: 1},
+		{Start: 0, End: 10, Value: 2},
+		{Start: maxKey - 10, End: maxKey, Value: 3},
+	}); err != nil {
+		t.Fatalf("boundary ImportSlice failed: %v", err)
+	}
+	if err := boundary.checkBTreeInvariants(); err != nil {
+		t.Fatalf("boundary checkBTreeInvariants failed: %v", err)
+	}
+	if got := boundary.FirstLargeEnoughGap(10); !got.Ok() {
+		t.Fatalf("FirstLargeEnoughGap(10) = terminal, want [%d, 0)", minKey+10)
+	} else if got.Range() != (Range{Start: minKey + 10, End: 0}) {
+		t.Fatalf("FirstLargeEnoughGap(10) = %v, want [%d, 0)", got.Range(), minKey+10)
+	}
+	if got := boundary.LastLargeEnoughGap(10); !got.Ok() {
+		t.Fatalf("LastLargeEnoughGap(10) = terminal, want [10, %d)", maxKey-10)
+	} else if got.Range() != (Range{Start: 10, End: maxKey - 10}) {
+		t.Fatalf("LastLargeEnoughGap(10) = %v, want [10, %d)", got.Range(), maxKey-10)
+	}
+
+	var full gapSet
+	if err := full.ImportSlice([]gapFlatSegment{{Start: minKey, End: maxKey, Value: 1}}); err != nil {
+		t.Fatalf("full ImportSlice failed: %v", err)
+	}
+	if err := full.checkBTreeInvariants(); err != nil || full.FirstLargeEnoughGap(1).Ok() {
+		t.Fatalf("full gapSet invalid: invariantErr=%v gap=%v", err, full.FirstLargeEnoughGap(1))
+	}
+}
+
+func TestImportSliceSizesAndInvariants(t *testing.T) {
+	sizes := make([]int, 0, 46)
+	for n := 0; n <= 40; n++ {
+		sizes = append(sizes, n)
+	}
+	sizes = append(sizes, 215, 216, 1295, 1296, 4096)
+	for _, n := range sizes {
+		fs := make([]FlatSegment, n)
+		gfs := make([]gapFlatSegment, n)
+		pos := 0
+		for i := 0; i < n; i++ {
+			start, end := pos, pos+5
+			val := start + valueOffset
+			fs[i] = FlatSegment{Start: start, End: end, Value: val}
+			gfs[i] = gapFlatSegment{Start: start, End: end, Value: val}
+			gap := 2 * (1 + i%3)
+			if i == (2*n)/3 {
+				gap = 9
+			}
+			pos = end + gap
+		}
+
+		var s Set
+		if err := s.ImportSlice(fs); err != nil {
+			t.Fatalf("n=%d: Set.ImportSlice failed: %v", n, err)
+		}
+		if err := s.checkBTreeInvariants(); err != nil {
+			t.Fatalf("n=%d: B-tree invariant failed: %v", n, err)
+		}
+		if err := s.segmentTestCheck(n, validate); err != nil {
+			t.Fatalf("n=%d: Set.segmentTestCheck failed: %v", n, err)
+		}
+		if got := s.ExportSlice(); !slices.Equal(got, fs) {
+			t.Fatalf("n=%d: Set round-trip mismatch: got %v, want %v", n, got, fs)
+		}
+
+		var gs gapSet
+		if err := gs.ImportSlice(gfs); err != nil {
+			t.Fatalf("n=%d: gapSet.ImportSlice failed: %v", n, err)
+		}
+		if err := gs.checkBTreeInvariants(); err != nil {
+			t.Fatalf("n=%d: gapSet invariant failed: %v", n, err)
+		}
+		if err := gs.segmentTestCheck(n, validate); err != nil {
+			t.Fatalf("n=%d: gapSet.segmentTestCheck failed: %v", n, err)
+		}
+		if n >= 6 {
+			target := (2 * n) / 3
+			want := Range{Start: gfs[target].End, End: gfs[target+1].Start}
+			if got := gs.LowerBoundGap(gfs[0].End).NextLargeEnoughGap(9); !got.Ok() {
+				t.Fatalf("n=%d: NextLargeEnoughGap(9) = terminal, want %v", n, want)
+			} else if got.Range() != want {
+				t.Fatalf("n=%d: NextLargeEnoughGap(9) = %v, want %v", n, got.Range(), want)
+			}
+			if got := gs.LowerBoundGap(gfs[n-1].End).PrevLargeEnoughGap(9); !got.Ok() {
+				t.Fatalf("n=%d: PrevLargeEnoughGap(9) = terminal, want %v", n, want)
+			} else if got.Range() != want {
+				t.Fatalf("n=%d: PrevLargeEnoughGap(9) = %v, want %v", n, got.Range(), want)
+			}
+		}
+	}
+}
+
+func TestImportSliceAdjacentEqualValues(t *testing.T) {
+	const (
+		adjN      = 64
+		sharedVal = 42
+	)
+	adjFS := make([]FlatSegment, adjN)
+	adjGFS := make([]gapFlatSegment, adjN)
+	minKey := gapSetFunctions{}.MinKey()
+	maxKey := gapSetFunctions{}.MaxKey()
+	step := (maxKey - minKey) / adjN
+	for i := 0; i < adjN; i++ {
+		adjFS[i] = FlatSegment{Start: i * 5, End: (i + 1) * 5, Value: sharedVal}
+		start := minKey + i*step
+		end := start + step
+		if i == adjN-1 {
+			end = maxKey
+		}
+		adjGFS[i] = gapFlatSegment{Start: start, End: end, Value: sharedVal}
+	}
+	var adjSet Set
+	if err := adjSet.ImportSlice(adjFS); err != nil {
+		t.Fatalf("adjacent Set.ImportSlice failed: %v", err)
+	}
+	if err := adjSet.checkBTreeInvariants(); err != nil {
+		t.Fatalf("adjacent Set B-tree invariant failed: %v", err)
+	}
+	if got := adjSet.ExportSlice(); !slices.Equal(got, adjFS) {
+		t.Fatalf("adjacent Set round-trip mismatch: got %v, want %v", got, adjFS)
+	}
+	var adjGap gapSet
+	if err := adjGap.ImportSlice(adjGFS); err != nil {
+		t.Fatalf("adjacent full-span gapSet.ImportSlice failed: %v", err)
+	}
+	if err := adjGap.checkBTreeInvariants(); err != nil {
+		t.Fatalf("adjacent full-span gapSet invariant failed: %v", err)
+	}
+	if got := adjGap.ExportSlice(); !slices.Equal(got, adjGFS) {
+		t.Fatalf("adjacent full-span gapSet round-trip mismatch: got %v, want %v", got, adjGFS)
+	}
+	if adjGap.FirstLargeEnoughGap(1).Ok() {
+		t.Fatalf("adjacent full-span gapSet unexpectedly reported gap %v", adjGap.FirstLargeEnoughGap(1).Range())
+	}
+}
+
+func TestImportSliceUnsignedMinDegree10(t *testing.T) {
+	for _, invalid := range [][]uint64GapFlatSegment{
+		{{Start: 10, End: 10, Value: 1}},
+		{{Start: 20, End: 10, Value: 1}},
+		{{Start: ^uint64(0), End: 1, Value: 1}},
+		{{Start: 0, End: 10, Value: 1}, {Start: 5, End: 15, Value: 2}},
+	} {
+		var s uint64GapSet
+		if err := s.ImportSlice(invalid); err == nil || !s.IsEmpty() {
+			t.Fatalf("ImportSlice(%v): err=%v empty=%t, want error and empty", invalid, err, s.IsEmpty())
+		}
+	}
+
+	for _, n := range []int{1, 19, 20, 399, 400, 500} {
+		fs := make([]uint64GapFlatSegment, n)
+		for i := 0; i < n; i++ {
+			start := uint64(i) * 16
+			fs[i] = uint64GapFlatSegment{Start: start, End: start + 8, Value: i}
+		}
+		fs[n-1] = uint64GapFlatSegment{Start: ^uint64(0) - 8, End: ^uint64(0), Value: n - 1}
+		var s uint64GapSet
+		if err := s.ImportSlice(fs); err != nil {
+			t.Fatalf("n=%d: uint64GapSet.ImportSlice failed: %v", n, err)
+		}
+		if err := s.checkBTreeInvariants(); err != nil {
+			t.Fatalf("n=%d: uint64GapSet invariant failed: %v", n, err)
+		}
+		if got := s.ExportSlice(); !slices.Equal(got, fs) {
+			t.Fatalf("n=%d: uint64GapSet round-trip mismatch: got %v, want %v", n, got, fs)
+		}
+		if n >= 2 {
+			wantGap := uint64Range{Start: fs[n-2].End, End: fs[n-1].Start}
+			if got := s.FirstLargeEnoughGap(16); !got.Ok() {
+				t.Fatalf("n=%d: FirstLargeEnoughGap(16) = terminal, want %v", n, wantGap)
+			} else if got.Range() != wantGap {
+				t.Fatalf("n=%d: FirstLargeEnoughGap(16) = %v, want %v", n, got.Range(), wantGap)
+			}
+		}
+	}
+}
+
+func TestImportSlicePostImportMutations(t *testing.T) {
+	const n = 215
+	fs := make([]FlatSegment, n)
+	gfs := make([]gapFlatSegment, n)
+	var ref Set
+	var refGap gapSet
+	for i := 0; i < n; i++ {
+		r := Range{Start: 4 * i, End: 4*i + 2}
+		v := r.Start + valueOffset
+		fs[i] = FlatSegment{Start: r.Start, End: r.End, Value: v}
+		gfs[i] = gapFlatSegment{Start: r.Start, End: r.End, Value: v}
+		ref.InsertWithoutMergingRange(r, v)
+		refGap.InsertWithoutMergingRange(r, v)
+	}
+
+	var s Set
+	var gs gapSet
+	if err := s.ImportSlice(fs); err != nil {
+		t.Fatalf("Set.ImportSlice: %v", err)
+	}
+	if err := gs.ImportSlice(gfs); err != nil {
+		t.Fatalf("gapSet.ImportSlice: %v", err)
+	}
+
+	rng := rand.New(rand.NewSource(7))
+	for _, i := range rng.Perm(n) {
+		r := Range{Start: 4*i + 2, End: 4*i + 3}
+		v := r.Start + valueOffset
+		s.InsertWithoutMergingRange(r, v)
+		ref.InsertWithoutMergingRange(r, v)
+		gs.InsertWithoutMergingRange(r, v)
+		refGap.InsertWithoutMergingRange(r, v)
+	}
+	mergeRange := Range{Start: 4*n - 1, End: 4*n + 1}
+	mergeVal := 4*n - 2 + valueOffset
+	s.InsertRange(mergeRange, mergeVal)
+	ref.InsertRange(mergeRange, mergeVal)
+	gs.InsertRange(mergeRange, mergeVal)
+	refGap.InsertRange(mergeRange, mergeVal)
+	if seg := gs.FindSegment(4*n - 1); !seg.Ok() {
+		t.Fatalf("gapSet.FindSegment(%d) = terminal, want merged segment", 4*n-1)
+	} else if seg.Range() != (Range{Start: 4*n - 2, End: 4*n + 1}) {
+		t.Fatalf("gapSet.InsertRange did not merge: got %v", seg.Range())
+	}
+	for _, i := range rng.Perm(n)[:n/2] {
+		s.Remove(s.FindSegment(4 * i))
+		ref.Remove(ref.FindSegment(4 * i))
+		gs.Remove(gs.FindSegment(4 * i))
+		refGap.Remove(refGap.FindSegment(4 * i))
+	}
+
+	if err := s.checkBTreeInvariants(); err != nil {
+		t.Fatalf("Set B-tree invariant failed after mutations: %v", err)
+	}
+	if got, want := s.ExportSlice(), ref.ExportSlice(); !slices.Equal(got, want) {
+		t.Fatalf("Set diverged from reference after mutations: got %v, want %v", got, want)
+	}
+	if err := gs.checkBTreeInvariants(); err != nil {
+		t.Fatalf("gapSet invariant failed after mutations: %v", err)
+	}
+	if got, want := gs.ExportSlice(), refGap.ExportSlice(); !slices.Equal(got, want) {
+		t.Fatalf("gapSet diverged from reference after mutations: got %v, want %v", got, want)
+	}
+	for seg := s.FirstSegment(); seg.Ok(); seg = s.Remove(seg).NextSegment() {
+	}
+	if !s.IsEmpty() {
+		t.Fatalf("Set not empty after removing all segments")
+	}
+	for seg := gs.FirstSegment(); seg.Ok(); seg = gs.Remove(seg).NextSegment() {
+	}
+	if !gs.IsEmpty() {
+		t.Fatalf("gapSet not empty after removing all segments")
+	}
+}
+
 func benchmarkAddSequential(b *testing.B, size int) {
 	for n := 0; n < b.N; n++ {
 		var s Set
@@ -836,4 +1177,73 @@ func BenchmarkAddFindRemoveRandom(b *testing.B) {
 			benchmarkAddFindRemoveRandom(b, test.size)
 		})
 	}
+}
+
+func BenchmarkImportSlice(b *testing.B) {
+	for _, size := range []int{0, 1, 5, 64, 1024, 4096, 16384} {
+		fs := make([]FlatSegment, size)
+		gfs := make([]gapFlatSegment, size)
+		for i := 0; i < size; i++ {
+			fs[i] = FlatSegment{Start: 2 * i, End: 2*i + 1, Value: i}
+			gfs[i] = gapFlatSegment{Start: 2 * i, End: 2*i + 1, Value: i}
+		}
+		b.Run(fmt.Sprintf("Set/%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var s Set
+				if err := s.ImportSlice(fs); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("GapSet/%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var s gapSet
+				if err := s.ImportSlice(gfs); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkImportSliceThenInsert(b *testing.B) {
+	const size = 4096
+	const inserts = 512
+	fs := make([]FlatSegment, size)
+	gfs := make([]gapFlatSegment, size)
+	for i := 0; i < size; i++ {
+		fs[i] = FlatSegment{Start: 4 * i, End: 4*i + 1, Value: i}
+		gfs[i] = gapFlatSegment{Start: 4 * i, End: 4*i + 1, Value: i}
+	}
+	order := rand.New(rand.NewSource(1)).Perm(size)[:inserts]
+	b.Run("Set", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			var s Set
+			if err := s.ImportSlice(fs); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			for _, idx := range order {
+				s.InsertWithoutMergingRange(Range{Start: 4*idx + 2, End: 4*idx + 3}, idx)
+			}
+		}
+	})
+	b.Run("GapSet", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			var s gapSet
+			if err := s.ImportSlice(gfs); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			for _, idx := range order {
+				s.InsertWithoutMergingRange(Range{Start: 4*idx + 2, End: 4*idx + 3}, idx)
+			}
+		}
+	})
 }

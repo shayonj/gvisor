@@ -2087,27 +2087,88 @@ func (s *Set) ExportSlice() []FlatSegment {
 	return fs
 }
 
-// ImportSlice initializes the given set from the given slice.
-//
-// Preconditions:
-//   - s must be empty.
-//   - fs must represent a valid set (the segments in fs must have valid
-//     lengths that do not overlap).
-//   - The segments in fs must be sorted in ascending key order.
+// ImportSlice initializes the given set from the given slice. It returns an
+// error, leaving s unmodified, if s is not empty or if fs is unsorted,
+// overlapping, out of bounds, or contains an empty, inverted, or overflowing
+// range.
 func (s *Set) ImportSlice(fs []FlatSegment) error {
 	if !s.IsEmpty() {
 		return fmt.Errorf("cannot import into non-empty set %v", s)
 	}
-	gap := s.FirstGap()
+	if len(fs) == 0 {
+		return nil
+	}
+	minKey := Functions{}.MinKey()
+	maxKey := Functions{}.MaxKey()
+	lastEnd := minKey
 	for i := range fs {
 		f := &fs[i]
-		r := Range{f.Start, f.End}
-		if !gap.Range().IsSupersetOf(r) {
+		r := Range{Start: f.Start, End: f.End}
+		if f.Start >= f.End || r.Length() <= 0 {
+			return fmt.Errorf("invalid segment range: %v => %v", r, f.Value)
+		}
+		if f.Start < minKey || f.End > maxKey {
+			return fmt.Errorf("segment out of bounds: %v => %v", r, f.Value)
+		}
+		if f.Start < lastEnd {
 			return fmt.Errorf("segment overlaps a preceding segment or is incorrectly sorted: %v => %v", r, f.Value)
 		}
-		gap = s.InsertWithoutMerging(gap, r, f.Value).NextGap()
+		lastEnd = f.End
 	}
+	childCap := 1
+	for limit := len(fs) / maxDegree; childCap <= limit; {
+		childCap *= maxDegree
+	}
+	s.root.importSlice(fs, childCap)
 	return nil
+}
+
+// importSlice recursively populates subtree n from validated segments fs, where
+// childCap is maxDegree^height (1 + a child subtree's max segment count).
+func (n *node) importSlice(fs []FlatSegment, childCap int) {
+	if childCap == 1 {
+		n.nrSegments = len(fs)
+		keys := n.keys[:len(fs)]
+		values := n.values[:len(fs)]
+		for i := range fs {
+			f := &fs[i]
+			keys[i] = Range{Start: f.Start, End: f.End}
+			values[i] = f.Value
+		}
+		if trackGaps != 0 {
+			n.maxGap.Set(n.calculateMaxGapLeaf())
+		}
+		return
+	}
+	children := len(fs)/childCap + 1
+	nextChildCap := childCap / maxDegree
+	n.hasChildren = true
+	n.nrSegments = children - 1
+	rem := len(fs) - (children - 1)
+	base := rem / children
+	extra := rem % children
+	pos := 0
+	for i := 0; i < children; i++ {
+		sz := base
+		if i < extra {
+			sz++
+		}
+		if i < children-1 {
+			f := &fs[pos+sz]
+			n.keys[i] = Range{Start: f.Start, End: f.End}
+			n.values[i] = f.Value
+		}
+		child := &node{
+			parent:      n,
+			parentIndex: i,
+		}
+		n.children[i] = child
+		child.importSlice(fs[pos:pos+sz], nextChildCap)
+		pos += sz + 1
+	}
+	if trackGaps != 0 {
+		n.maxGap.Set(n.calculateMaxGapInternal())
+	}
 }
 
 // segmentTestCheck returns an error if s is incorrectly sorted, does not
@@ -2148,4 +2209,66 @@ func (s *Set) countSegments() (segments int) {
 		segments++
 	}
 	return segments
+}
+
+// checkBTreeInvariants checks B-tree structure and maxGap invariants (testing only).
+func (s *Set) checkBTreeInvariants() error {
+	_, err := s.root.checkBTreeInvariants(nil, 0)
+	return err
+}
+
+// checkBTreeInvariants recursively verifies subtree n and returns its height.
+func (n *node) checkBTreeInvariants(parent *node, parentIndex int) (int, error) {
+	if n.parent != parent || (parent != nil && n.parentIndex != parentIndex) {
+		return 0, fmt.Errorf("node parent=(%p,%d), want (%p,%d)", n.parent, n.parentIndex, parent, parentIndex)
+	}
+	minSegs := minDegree - 1
+	if parent == nil {
+		minSegs = 0
+		if n.hasChildren {
+			minSegs = 1
+		}
+	}
+	if n.nrSegments < minSegs || n.nrSegments > maxDegree-1 {
+		return 0, fmt.Errorf("node has %d segments, want [%d, %d]", n.nrSegments, minSegs, maxDegree-1)
+	}
+	childCount := 0
+	var wantDepth int
+	if n.hasChildren {
+		childCount = n.nrSegments + 1
+		for i := 0; i < childCount; i++ {
+			if n.children[i] == nil {
+				return 0, fmt.Errorf("nil child at index %d", i)
+			}
+			d, err := n.children[i].checkBTreeInvariants(n, i)
+			if err != nil {
+				return 0, err
+			}
+			if i == 0 {
+				wantDepth = d
+			} else if d != wantDepth {
+				return 0, fmt.Errorf("uneven leaf depth: child %d has %d, want %d", i, d, wantDepth)
+			}
+		}
+	}
+	for i := childCount; i < len(n.children); i++ {
+		if n.children[i] != nil {
+			return 0, fmt.Errorf("non-nil unused child at index %d", i)
+		}
+	}
+	if trackGaps != 0 && n.nrSegments > 0 {
+		var want Key
+		if n.hasChildren {
+			want = n.calculateMaxGapInternal()
+		} else {
+			want = n.calculateMaxGapLeaf()
+		}
+		if got := n.maxGap.Get(); got != want {
+			return 0, fmt.Errorf("maxGap = %d, want %d", got, want)
+		}
+	}
+	if !n.hasChildren {
+		return 0, nil
+	}
+	return wantDepth + 1, nil
 }

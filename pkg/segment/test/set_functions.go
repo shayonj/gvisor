@@ -53,3 +53,19 @@ func (s gapSetFunctions) MinKey() int {
 func (s gapSetFunctions) MaxKey() int {
 	return s.setFunctions.MaxKey() / 2
 }
+
+type uint64GapSetFunctions struct{}
+
+func (uint64GapSetFunctions) MinKey() uint64 { return 0 }
+
+func (uint64GapSetFunctions) MaxKey() uint64 { return ^uint64(0) }
+
+func (uint64GapSetFunctions) ClearValue(*int) {}
+
+func (uint64GapSetFunctions) Merge(_ uint64Range, val1 int, _ uint64Range, val2 int) (int, bool) {
+	return val1, val1 == val2
+}
+
+func (uint64GapSetFunctions) Split(_ uint64Range, val int, _ uint64) (int, int) {
+	return val, val
+}
