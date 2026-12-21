@@ -136,6 +136,37 @@ type protocol struct {
 
 	dispatcher dispatcher
 
+	// twMu protects the compact TIME-WAIT table, port index, expiry list, and timer.
+	twMu sync.RWMutex `state:"nosave"`
+	// tw maps each compacted TIME-WAIT 4-tuple to its record.
+	// +checklocks:twMu
+	tw map[stack.TransportEndpointID]*compactTimeWait `state:"nosave"`
+	// twByPort counts compacted TIME-WAIT entries per (network protocol, local port) for wildcard binds.
+	// +checklocks:twMu
+	twByPort map[twPortProto]uint32 `state:"nosave"`
+	// twByPortAddr counts compacted TIME-WAIT entries per (network protocol, local port, local IP).
+	// +checklocks:twMu
+	twByPortAddr map[twPortAddr]uint32 `state:"nosave"`
+	// twHead and twTail bound the expiry-ordered list of compacted TIME-WAIT entries.
+	// +checklocks:twMu
+	twHead *compactTimeWait `state:"nosave"`
+	// +checklocks:twMu
+	twTail *compactTimeWait `state:"nosave"`
+	// twCount mirrors len(tw) for lock-free fast-path checks when no entries exist.
+	twCount atomicbitops.Uint32 `state:"nosave"`
+	// twTimer fires at twNextExpiry to reap expired compacted TIME-WAIT entries.
+	// +checklocks:twMu
+	twTimer tcpip.Timer `state:"nosave"`
+	// +checklocks:twMu
+	twNextExpiry tcpip.MonotonicTime `state:"nosave"`
+	// +checklocks:twMu
+	twTimerArmed bool `state:"nosave"`
+	// twPaused suppresses reaping and new compaction while the stack is paused for save.
+	// +checklocks:twMu
+	twPaused bool `state:"nosave"`
+	// twSaved carries the flat binary table of compacted TIME-WAIT records across checkpoint/restore.
+	twSaved []byte
+
 	// restoreProbes are the restored endpoints that probe their peers once
 	// the processors start.
 	// +checklocks:mu
@@ -210,6 +241,9 @@ func (p *protocol) HandleUnknownDestinationPacket(id stack.TransportEndpointID, 
 		return stack.UnknownDestinationPacketMalformed
 	}
 
+	if p.handleCompactTimeWait(s, false) {
+		return stack.UnknownDestinationPacketHandled
+	}
 	if !s.flags.Contains(header.TCPFlagRst) {
 		replyWithReset(p.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
 	}
@@ -571,6 +605,7 @@ func (p *protocol) SendBufferSize() tcpip.TCPSendBufferSizeRangeOption {
 func (p *protocol) Close() {
 	p.restoreProbesStop.Store(true)
 	p.dispatcher.close()
+	p.closeCompactTimeWait()
 }
 
 // Wait implements stack.TransportProtocol.Wait.
@@ -585,15 +620,22 @@ func (p *protocol) Pause() {
 	p.restoreProbesWG.Wait()
 	p.restoreProbesStop.Store(false)
 	p.dispatcher.pause()
+	p.pauseCompactTimeWait()
 }
 
 // Resume implements stack.TransportProtocol.Resume.
 func (p *protocol) Resume() {
+	p.twSaved = nil
+	p.resumeCompactTimeWait()
 	p.dispatcher.resume()
 }
 
 // Restore implements stack.TransportProtocol.Restore.
 func (p *protocol) Restore() {
+	if len(p.twSaved) > 0 {
+		p.decodeCompactTimeWait(p.twSaved)
+		p.twSaved = nil
+	}
 	p.dispatcher.start()
 	p.mu.Lock()
 	eps := p.restoreProbes

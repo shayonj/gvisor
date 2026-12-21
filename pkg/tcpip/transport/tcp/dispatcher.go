@@ -240,6 +240,9 @@ func startTimeWait(ep *Endpoint) {
 	// Wake up any waiters before we start TIME-WAIT.
 	ep.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
 	timeWaitDuration := ep.getTimeWaitDuration()
+	if ep.protocol.enterCompactTimeWait(ep, timeWaitDuration) {
+		return
+	}
 	ep.timeWaitTimer = ep.stack.Clock().AfterFunc(timeWaitDuration, ep.timeWaitTimerExpired)
 }
 

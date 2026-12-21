@@ -75,6 +75,11 @@ func (f *Forwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Packet
 	if !s.csumValid || !s.flags.Contains(header.TCPFlagSyn) || s.flags.Contains(header.TCPFlagAck) {
 		return false
 	}
+	// Match full forwarded endpoints in TIME-WAIT by dropping SYNs for compacted
+	// tuples until TIME-WAIT expires.
+	if f.listen.protocol != nil && f.listen.protocol.handleCompactTimeWait(s, false) {
+		return true
+	}
 
 	opts := parseSynSegmentOptions(s)
 

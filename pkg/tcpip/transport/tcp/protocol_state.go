@@ -19,6 +19,11 @@ import (
 	"fmt"
 )
 
+// beforeSave is invoked by stateify.
+func (p *protocol) beforeSave() {
+	p.twSaved = p.encodeCompactTimeWait()
+}
+
 // afterLoad is invoked by stateify.
 func (p *protocol) afterLoad(ctx context.Context) {
 	rng := p.stack.SecureRNG()

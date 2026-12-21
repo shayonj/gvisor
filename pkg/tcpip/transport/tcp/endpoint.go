@@ -2443,6 +2443,10 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 		if err != nil {
 			return err
 		}
+		if !e.protocol.allowCompactTimeWaitConnect(e.TransportEndpointInfo.ID, false) {
+			e.stack.UnregisterTransportEndpoint(netProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+			return &tcpip.ErrPortInUse{}
+		}
 	} else {
 		// The endpoint doesn't have a local port yet, so try to get
 		// one. Make sure that it isn't one that will result in the same
@@ -2478,7 +2482,12 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 				BindToDevice: bindToDevice,
 				Dest:         netip.AddrPortFrom(addr.Addr, addr.Port),
 			}
-			if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, nil /* testPort */); err != nil {
+			checkTW := func(port uint16) (bool, tcpip.Error) {
+				transEPID := e.TransportEndpointInfo.ID
+				transEPID.Local = netip.AddrPortFrom(transEPID.Local.Addr(), port)
+				return e.protocol.allowCompactTimeWaitConnect(transEPID, reuse), nil
+			}
+			if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, checkTW); err != nil {
 				if _, ok := err.(*tcpip.ErrPortInUse); !ok || !reuse {
 					return false, nil
 				}
@@ -2524,7 +2533,7 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 					BindToDevice: bindToDevice,
 					Dest:         netip.AddrPortFrom(addr.Addr, addr.Port),
 				}
-				if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, nil /* testPort */); err != nil {
+				if _, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, checkTW); err != nil {
 					return false, nil
 				}
 			}
@@ -3007,6 +3016,9 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		Dest:         netip.AddrPort{},
 	}
 	port, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, func(p uint16) (bool, tcpip.Error) {
+		if e.protocol.hasCompactTimeWaitBindConflict(netProtos, addr.Addr, p, e.portFlags, addr.Port != 0) {
+			return false, nil
+		}
 		id := e.TransportEndpointInfo.ID
 		id.Local = netip.AddrPortFrom(id.Local.Addr(), p)
 		// CheckRegisterTransportEndpoint should only return an error if there is a

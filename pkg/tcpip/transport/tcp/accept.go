@@ -475,6 +475,9 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			return nil
 		}
 	}
+	if e.protocol != nil && e.protocol.handleCompactTimeWait(s, true) {
+		return nil
+	}
 
 	e.rcvQueueMu.Lock()
 	rcvClosed := e.RcvClosed

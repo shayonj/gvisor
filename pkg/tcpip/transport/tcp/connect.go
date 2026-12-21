@@ -1188,6 +1188,9 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 		)
 	}
 	if ep == nil {
+		if e.protocol.handleCompactTimeWait(s, false) {
+			return
+		}
 		if !s.flags.Contains(header.TCPFlagRst) {
 			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
 		}
@@ -1566,14 +1569,7 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
 
 // +checklocks:e.mu
 func (e *Endpoint) getTimeWaitDuration() time.Duration {
-	timeWaitDuration := DefaultTCPTimeWaitTimeout
-
-	// Get the stack wide configuration.
-	var tcpTW tcpip.TCPTimeWaitTimeoutOption
-	if err := e.stack.TransportProtocolOption(ProtocolNumber, &tcpTW); err == nil {
-		timeWaitDuration = time.Duration(tcpTW)
-	}
-	return timeWaitDuration
+	return e.protocol.timeWaitDuration()
 }
 
 // timeWaitTimerExpired is called when an endpoint completes the required time
