@@ -655,6 +655,61 @@ func TestMutateRange(t *testing.T) {
 	}
 }
 
+func TestExportSlice(t *testing.T) {
+	var empty Set
+	if got := empty.ExportSlice(); got != nil {
+		t.Errorf("empty Set.ExportSlice() = %#v, want nil", got)
+	}
+
+	// Straddle maxDegree=6 in-order insertion height boundaries (5, 20, 65).
+	for _, n := range []int{1, 5, 6, 20, 21, 65, 66} {
+		var s Set
+		want := make([]FlatSegment, n)
+		for i := 0; i < n; i++ {
+			r := Range{Start: 2 * i, End: 2*i + 1}
+			v := i + valueOffset
+			s.InsertWithoutMergingRange(r, v)
+			want[i] = FlatSegment{Start: r.Start, End: r.End, Value: v}
+		}
+		got := s.ExportSlice()
+		if !slices.Equal(got, want) {
+			t.Fatalf("size %d: ExportSlice() = %v, want %v", n, got, want)
+		}
+		if cap(got) != len(got) {
+			t.Fatalf("size %d: cap(ExportSlice()) = %d, want %d", n, cap(got), len(got))
+		}
+	}
+
+	// Verify saveRoot matches iterator order with exact capacity on sparsely
+	// populated nodes after random insertions and removals.
+	r := rand.New(rand.NewSource(1))
+	var s Set
+	for _, i := range r.Perm(1000) {
+		s.InsertWithoutMergingRange(Range{Start: 2 * i, End: 2*i + 1}, i+valueOffset)
+	}
+	for _, i := range r.Perm(1000)[:500] {
+		s.Remove(s.FindSegment(2 * i))
+	}
+	var want []FlatSegment
+	for seg := s.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		want = append(want, FlatSegment{Start: seg.Start(), End: seg.End(), Value: seg.Value()})
+	}
+	got := s.saveRoot()
+	if !slices.Equal(got, want) {
+		t.Fatalf("sparse saveRoot() = %v, want %v", got, want)
+	}
+	if cap(got) != len(got) {
+		t.Fatalf("sparse cap(saveRoot()) = %d, want %d", cap(got), len(got))
+	}
+
+	// Draining a multi-level Set via Remove must return nil.
+	for seg := s.FirstSegment(); seg.Ok(); seg = s.Remove(seg).NextSegment() {
+	}
+	if got := s.ExportSlice(); got != nil {
+		t.Errorf("drained Set.ExportSlice() = %#v, want nil", got)
+	}
+}
+
 func benchmarkAddSequential(b *testing.B, size int) {
 	for n := 0; n < b.N; n++ {
 		var s Set
@@ -834,6 +889,23 @@ func BenchmarkAddFindRemoveRandom(b *testing.B) {
 	for _, test := range testSizes {
 		b.Run(test.desc, func(b *testing.B) {
 			benchmarkAddFindRemoveRandom(b, test.size)
+		})
+	}
+}
+
+func BenchmarkExportSlice(b *testing.B) {
+	for _, size := range []int{0, 1, 5, 64, 1024, 4096, 16384, 65536} {
+		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
+			var s Set
+			for i := 0; i < size; i++ {
+				s.InsertWithoutMergingRange(Range{Start: 2 * i, End: 2*i + 1}, i)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if fs := s.ExportSlice(); len(fs) != size {
+					b.Fatalf("exported %d segments, want %d", len(fs), size)
+				}
+			}
 		})
 	}
 }

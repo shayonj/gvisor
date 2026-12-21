@@ -2074,9 +2074,13 @@ type FlatSegment struct {
 }
 
 // ExportSlice returns a copy of all segments in the given set, in ascending
-// key order.
+// key order. It returns nil if s is empty. Otherwise, the returned slice has
+// cap equal to len.
 func (s *Set) ExportSlice() []FlatSegment {
-	var fs []FlatSegment
+	if s.IsEmpty() {
+		return nil
+	}
+	fs := make([]FlatSegment, 0, s.root.subtreeSegments())
 	for seg := s.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		fs = append(fs, FlatSegment{
 			Start: seg.Start(),
@@ -2085,6 +2089,18 @@ func (s *Set) ExportSlice() []FlatSegment {
 		})
 	}
 	return fs
+}
+
+// subtreeSegments returns the number of segments in the subtree rooted at n.
+func (n *node) subtreeSegments() int {
+	if !n.hasChildren {
+		return n.nrSegments
+	}
+	total := n.nrSegments
+	for i := 0; i <= n.nrSegments; i++ {
+		total += n.children[i].subtreeSegments()
+	}
+	return total
 }
 
 // ImportSlice initializes the given set from the given slice.
