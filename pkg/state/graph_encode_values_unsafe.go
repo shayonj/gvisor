@@ -183,7 +183,7 @@ func (es *graphEncodeState) encodeDynamic(ti *typeInfo, data unsafe.Pointer) {
 }
 
 func (es *graphEncodeState) scratchAliased(p unsafe.Pointer, ti *typeInfo, zeroBefore int) bool {
-	if !ti.inlineStruct || ti.size == 0 {
+	if !ti.inlineStruct || ti.readOnlySave || ti.size == 0 {
 		return false
 	}
 	addr := uintptr(p)
@@ -201,7 +201,7 @@ func (es *graphEncodeState) scratchAliased(p unsafe.Pointer, ti *typeInfo, zeroB
 
 // encodeValueCopy encodes the value of type ti at p, which may be read-only.
 func (es *graphEncodeState) encodeValueCopy(ti *typeInfo, p unsafe.Pointer) {
-	if !ti.inlineStruct {
+	if !ti.inlineStruct || ti.readOnlySave {
 		es.encodeValue(ti, p)
 		return
 	}

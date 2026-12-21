@@ -695,3 +695,376 @@ func TestGraphIndirectInexactTypesRoundTrip(t *testing.T) {
 		t.Errorf("loaded.zeroArrPtrPtr = %v, want non-nil", loaded.zeroArrPtrPtr)
 	}
 }
+
+type readOnlyStringVal struct {
+	a string
+	b string
+}
+
+var lastReadOnlySaveAddr uintptr
+
+func (v *readOnlyStringVal) StateTypeName() string { return "state.readOnlyStringVal" }
+func (v *readOnlyStringVal) StateFields() []string { return []string{"a", "b"} }
+func (v *readOnlyStringVal) StateSave(s Sink) {
+	lastReadOnlySaveAddr = reflect.ValueOf(v).Pointer()
+	s.SaveString(0, &v.a)
+	s.SaveString(1, &v.b)
+}
+func (v *readOnlyStringVal) StateLoad(_ context.Context, s Source) {
+	s.LoadString(0, &v.a)
+	s.LoadString(1, &v.b)
+}
+
+type readOnlyCustomTagVal struct {
+	a string `state:".(string)"`
+}
+
+func (v *readOnlyCustomTagVal) StateTypeName() string { return "state.readOnlyCustomTagVal" }
+func (v *readOnlyCustomTagVal) StateFields() []string { return []string{"a"} }
+func (v *readOnlyCustomTagVal) StateSave(s Sink)      { s.SaveValue(0, v.a) }
+func (v *readOnlyCustomTagVal) StateLoad(_ context.Context, s Source) {
+	s.LoadValue(0, new(string), func(x any) { v.a = x.(string) })
+}
+
+type readOnlyNestedHookedVal struct {
+	inner scratchAliasVal
+}
+
+func (v *readOnlyNestedHookedVal) StateTypeName() string { return "state.readOnlyNestedHookedVal" }
+func (v *readOnlyNestedHookedVal) StateFields() []string { return []string{"inner"} }
+func (v *readOnlyNestedHookedVal) StateSave(s Sink)      { s.Save(0, &v.inner) }
+func (v *readOnlyNestedHookedVal) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.inner)
+}
+
+type readOnlyAnonHookedVal struct {
+	anon struct {
+		inner scratchAliasVal
+	}
+}
+
+func (v *readOnlyAnonHookedVal) StateTypeName() string { return "state.readOnlyAnonHookedVal" }
+func (v *readOnlyAnonHookedVal) StateFields() []string { return []string{"inner"} }
+func (v *readOnlyAnonHookedVal) StateSave(s Sink)      { s.Save(0, &v.anon.inner) }
+func (v *readOnlyAnonHookedVal) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.anon.inner)
+}
+
+type readOnlyAnonPromotedVal struct {
+	anon struct {
+		scratchAliasVal `state:"nosave"`
+	}
+}
+
+func (v *readOnlyAnonPromotedVal) StateTypeName() string { return "state.readOnlyAnonPromotedVal" }
+func (v *readOnlyAnonPromotedVal) StateFields() []string { return []string{"anon"} }
+func (v *readOnlyAnonPromotedVal) StateSave(s Sink)      { s.Save(0, &v.anon) }
+func (v *readOnlyAnonPromotedVal) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.anon)
+}
+
+type readOnlyArrayHookedVal struct {
+	arr [2]scratchAliasVal
+}
+
+func (v *readOnlyArrayHookedVal) StateTypeName() string { return "state.readOnlyArrayHookedVal" }
+func (v *readOnlyArrayHookedVal) StateFields() []string { return []string{"arr"} }
+func (v *readOnlyArrayHookedVal) StateSave(s Sink)      { s.Save(0, &v.arr) }
+func (v *readOnlyArrayHookedVal) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.arr)
+}
+
+type readOnlyWaitHookedVal struct {
+	inner scratchAliasVal `state:"wait"`
+}
+
+func (v *readOnlyWaitHookedVal) StateTypeName() string { return "state.readOnlyWaitHookedVal" }
+func (v *readOnlyWaitHookedVal) StateFields() []string { return []string{"inner"} }
+func (v *readOnlyWaitHookedVal) StateSave(s Sink)      { s.Save(0, &v.inner) }
+func (v *readOnlyWaitHookedVal) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.inner)
+}
+
+type readOnlyPodVal struct {
+	x int
+}
+
+func (v *readOnlyPodVal) StateTypeName() string { return "state.readOnlyPodVal" }
+func (v *readOnlyPodVal) StateFields() []string { return []string{"x"} }
+func (v *readOnlyPodVal) StateSave(s Sink)      { s.SaveInt(0, &v.x) }
+func (v *readOnlyPodVal) StateLoad(_ context.Context, s Source) {
+	s.LoadInt(0, &v.x)
+}
+
+type readOnlyEmptyVal struct{}
+
+func (v *readOnlyEmptyVal) StateTypeName() string { return "state.readOnlyEmptyVal" }
+
+type readOnlyUnregInner struct {
+	x int
+}
+
+func (v *readOnlyUnregInner) StateTypeName() string { return "state.readOnlyUnregInner" }
+func (v *readOnlyUnregInner) StateFields() []string { return []string{"x"} }
+func (v *readOnlyUnregInner) StateSave(s Sink)      { s.SaveInt(0, &v.x) }
+func (v *readOnlyUnregInner) StateLoad(_ context.Context, s Source) {
+	s.LoadInt(0, &v.x)
+}
+
+type readOnlyUnregFieldVal struct {
+	inner readOnlyUnregInner
+}
+
+func (v *readOnlyUnregFieldVal) StateTypeName() string { return "state.readOnlyUnregFieldVal" }
+func (v *readOnlyUnregFieldVal) StateFields() []string { return []string{"inner"} }
+func (v *readOnlyUnregFieldVal) StateSave(s Sink)      { s.Save(0, &v.inner) }
+func (v *readOnlyUnregFieldVal) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.inner)
+}
+
+type readOnlyAnonWaitVal struct {
+	anon struct {
+		x int
+	} `state:"wait"`
+}
+
+func (v *readOnlyAnonWaitVal) StateTypeName() string { return "state.readOnlyAnonWaitVal" }
+func (v *readOnlyAnonWaitVal) StateFields() []string { return []string{"anon"} }
+func (v *readOnlyAnonWaitVal) StateSave(s Sink)      { s.Save(0, &v.anon) }
+func (v *readOnlyAnonWaitVal) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.anon)
+}
+
+type readOnlyCyclicVal struct {
+	name     string
+	children [2]*readOnlyCyclicVal
+	pod      readOnlyPodVal
+	empty    readOnlyEmptyVal
+	anonRO   struct {
+		s string
+	}
+	waitRO  readOnlyStringVal `state:"wait"`
+	_       scratchAliasVal
+	ignored scratchAliasVal `state:"nosave"`
+	zero    scratchAliasVal `state:"zerovalue"`
+	manual  scratchAliasVal `state:"manual"`
+	skip    scratchAliasVal `state:"ignore"`
+	when    time.Time
+}
+
+func (v *readOnlyCyclicVal) StateTypeName() string { return "state.readOnlyCyclicVal" }
+func (v *readOnlyCyclicVal) StateFields() []string {
+	return []string{"name", "children", "pod", "empty", "s", "waitRO", "when"}
+}
+func (v *readOnlyCyclicVal) StateSave(s Sink) {
+	if !IsZeroValue(&v.zero) {
+		Failf("zero is not zero")
+	}
+	s.SaveString(0, &v.name)
+	s.Save(1, &v.children)
+	s.Save(2, &v.pod)
+	s.Save(3, &v.empty)
+	s.SaveString(4, &v.anonRO.s)
+	s.Save(5, &v.waitRO)
+	s.Save(6, &v.when)
+}
+func (v *readOnlyCyclicVal) StateLoad(_ context.Context, s Source) {
+	s.LoadString(0, &v.name)
+	s.Load(1, &v.children)
+	s.Load(2, &v.pod)
+	s.Load(3, &v.empty)
+	s.LoadString(4, &v.anonRO.s)
+	s.LoadWait(5, &v.waitRO)
+	s.Load(6, &v.when)
+}
+
+type readOnlyMutualA struct {
+	p [2]*readOnlyMutualB
+}
+
+func (v *readOnlyMutualA) StateTypeName() string { return "state.readOnlyMutualA" }
+func (v *readOnlyMutualA) StateFields() []string { return []string{"p"} }
+func (v *readOnlyMutualA) StateSave(s Sink)      { s.Save(0, &v.p) }
+func (v *readOnlyMutualA) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.p)
+}
+
+type readOnlyMutualB struct {
+	a readOnlyMutualA
+}
+
+func (v *readOnlyMutualB) StateTypeName() string { return "state.readOnlyMutualB" }
+func (v *readOnlyMutualB) StateFields() []string { return []string{"a"} }
+func (v *readOnlyMutualB) StateSave(s Sink)      { s.Save(0, &v.a) }
+func (v *readOnlyMutualB) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.a)
+}
+
+type readOnlyAnyHolder struct {
+	val any
+}
+
+var lastReadOnlyAnyHolderAddr uintptr
+
+func (v *readOnlyAnyHolder) StateTypeName() string { return "state.readOnlyAnyHolder" }
+func (v *readOnlyAnyHolder) StateFields() []string { return []string{"val"} }
+func (v *readOnlyAnyHolder) StateSave(s Sink) {
+	lastReadOnlyAnyHolderAddr = reflect.ValueOf(v).Pointer()
+	s.Save(0, &v.val)
+}
+func (v *readOnlyAnyHolder) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.val)
+}
+
+type readOnlyMutatingHookedVal struct {
+	n int
+}
+
+func (v *readOnlyMutatingHookedVal) StateTypeName() string { return "state.readOnlyMutatingHookedVal" }
+func (v *readOnlyMutatingHookedVal) StateFields() []string { return []string{"n"} }
+func (v *readOnlyMutatingHookedVal) StateSave(s Sink) {
+	v.n++
+	s.SaveInt(0, &v.n)
+}
+func (v *readOnlyMutatingHookedVal) StateLoad(_ context.Context, s Source) {
+	s.LoadInt(0, &v.n)
+}
+
+type readOnlyIdentOverNoHooks readOnlyStringVal
+
+func (v *readOnlyIdentOverNoHooks) StateTypeName() string { return "state.readOnlyIdentOverNoHooks" }
+func (v *readOnlyIdentOverNoHooks) StateFields() []string {
+	return (*readOnlyStringVal)(v).StateFields()
+}
+func (v *readOnlyIdentOverNoHooks) StateSave(s Sink) { (*readOnlyStringVal)(v).StateSave(s) }
+func (v *readOnlyIdentOverNoHooks) StateLoad(ctx context.Context, s Source) {
+	(*readOnlyStringVal)(v).StateLoad(ctx, s)
+}
+
+type readOnlyIdentOverHooked readOnlyMutatingHookedVal
+
+func (v *readOnlyIdentOverHooked) StateTypeName() string { return "state.readOnlyIdentOverHooked" }
+func (v *readOnlyIdentOverHooked) StateFields() []string {
+	return (*readOnlyMutatingHookedVal)(v).StateFields()
+}
+func (v *readOnlyIdentOverHooked) StateSave(s Sink) { (*readOnlyMutatingHookedVal)(v).StateSave(s) }
+func (v *readOnlyIdentOverHooked) StateLoad(ctx context.Context, s Source) {
+	(*readOnlyMutatingHookedVal)(v).StateLoad(ctx, s)
+}
+
+var registerReadOnlySaveTypes = sync.OnceFunc(func() {
+	RegisterNoHooks((*readOnlyStringVal)(nil))
+	RegisterNoHooks((*readOnlyCustomTagVal)(nil))
+	RegisterNoHooks((*readOnlyNestedHookedVal)(nil))
+	RegisterNoHooks((*readOnlyAnonHookedVal)(nil))
+	RegisterNoHooks((*readOnlyAnonPromotedVal)(nil))
+	RegisterNoHooks((*readOnlyArrayHookedVal)(nil))
+	RegisterNoHooks((*readOnlyWaitHookedVal)(nil))
+	RegisterNoHooks((*readOnlyPodVal)(nil))
+	RegisterNoHooks((*readOnlyUnregFieldVal)(nil))
+	RegisterNoHooks((*readOnlyAnonWaitVal)(nil))
+	RegisterNoHooks((*readOnlyCyclicVal)(nil))
+	RegisterNoHooks((*readOnlyMutualA)(nil))
+	RegisterNoHooks((*readOnlyMutualB)(nil))
+	RegisterNoHooks((*readOnlyAnyHolder)(nil))
+	Register((*readOnlyMutatingHookedVal)(nil))
+	RegisterIdent((*readOnlyIdentOverNoHooks)(nil), (*readOnlyStringVal)(nil))
+	RegisterIdent((*readOnlyIdentOverHooked)(nil), (*readOnlyMutatingHookedVal)(nil))
+	registerScratchAliasTypes()
+	fingerprint.Store(0)
+})
+
+func TestReadOnlySaveClassification(t *testing.T) {
+	registerReadOnlySaveTypes()
+	// Look up readOnlyMutualA first to verify cyclic pointer-array resolution
+	// does not depend on lookup order.
+	_ = typeInfoOf(reflect.TypeFor[readOnlyMutualA]())
+
+	for _, tc := range []struct {
+		name string
+		typ  reflect.Type
+		want bool
+	}{
+		{"readOnlyStringVal", reflect.TypeFor[readOnlyStringVal](), true},
+		{"readOnlyCyclicVal", reflect.TypeFor[readOnlyCyclicVal](), true},
+		{"readOnlyMutualA", reflect.TypeFor[readOnlyMutualA](), true},
+		{"readOnlyMutualB", reflect.TypeFor[readOnlyMutualB](), true},
+		{"readOnlyAnyHolder", reflect.TypeFor[readOnlyAnyHolder](), true},
+		{"readOnlyIdentOverNoHooks", reflect.TypeFor[readOnlyIdentOverNoHooks](), true},
+		{"[2]readOnlyStringVal", reflect.TypeFor[[2]readOnlyStringVal](), true},
+		{"readOnlyCustomTagVal", reflect.TypeFor[readOnlyCustomTagVal](), false},
+		{"readOnlyNestedHookedVal", reflect.TypeFor[readOnlyNestedHookedVal](), false},
+		{"readOnlyAnonHookedVal", reflect.TypeFor[readOnlyAnonHookedVal](), false},
+		{"readOnlyAnonPromotedVal", reflect.TypeFor[readOnlyAnonPromotedVal](), false},
+		{"readOnlyArrayHookedVal", reflect.TypeFor[readOnlyArrayHookedVal](), false},
+		{"readOnlyWaitHookedVal", reflect.TypeFor[readOnlyWaitHookedVal](), false},
+		{"readOnlyUnregFieldVal", reflect.TypeFor[readOnlyUnregFieldVal](), false},
+		{"readOnlyAnonWaitVal", reflect.TypeFor[readOnlyAnonWaitVal](), false},
+		{"readOnlyPodVal", reflect.TypeFor[readOnlyPodVal](), true},
+		{"readOnlyEmptyVal", reflect.TypeFor[readOnlyEmptyVal](), true},
+		{"readOnlyMutatingHookedVal", reflect.TypeFor[readOnlyMutatingHookedVal](), false},
+		{"readOnlyIdentOverHooked", reflect.TypeFor[readOnlyIdentOverHooked](), false},
+		{"[2]scratchAliasVal", reflect.TypeFor[[2]scratchAliasVal](), false},
+		{"scratchAliasVal", reflect.TypeFor[scratchAliasVal](), false},
+	} {
+		if got := typeInfoOf(tc.typ).readOnlySave; got != tc.want {
+			t.Errorf("%s: readOnlySave = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestReadOnlySaveEncodeValueCopy(t *testing.T) {
+	registerReadOnlySaveTypes()
+
+	// Verify encodeValueCopy skips copying for readOnlySave types.
+	var ifaceVal any = readOnlyStringVal{a: "alpha", b: "beta"}
+	wantAddr := uintptr(efaceOf(&ifaceVal).data)
+	tiRO := typeInfoOf(reflect.TypeFor[readOnlyStringVal]())
+	es := &graphEncodeState{ctx: t.Context()}
+	lastReadOnlySaveAddr = 0
+	es.encodeValueCopy(tiRO, efaceOf(&ifaceVal).data)
+	if lastReadOnlySaveAddr != wantAddr {
+		t.Fatalf("encodeValueCopy copied readOnlySave value: got addr %#x, want %#x", lastReadOnlySaveAddr, wantAddr)
+	}
+	if len(es.copies) != 0 {
+		t.Fatalf("encodeValueCopy populated es.copies for readOnlySave type: %v", es.copies)
+	}
+
+	// Verify a readOnlySave struct boxed in an interface is encoded in place
+	// while an inner mutating hooked struct in its any field is still copied.
+	var nested any = readOnlyAnyHolder{val: readOnlyMutatingHookedVal{n: 10}}
+	wantOuterAddr := uintptr(efaceOf(&nested).data)
+	lastReadOnlyAnyHolderAddr = 0
+	var gotNested any
+	graphRoundTrip(t, &nested, &gotNested)
+	if lastReadOnlyAnyHolderAddr != wantOuterAddr {
+		t.Fatalf("outer readOnlySave struct was copied: got addr %#x, want %#x", lastReadOnlyAnyHolderAddr, wantOuterAddr)
+	}
+	if orig := nested.(readOnlyAnyHolder).val.(readOnlyMutatingHookedVal); orig.n != 10 {
+		t.Fatalf("saveGraph mutated nested hooked interface payload: got %d, want 10", orig.n)
+	}
+	if got := gotNested.(readOnlyAnyHolder).val.(readOnlyMutatingHookedVal); got.n != 11 {
+		t.Fatalf("roundtrip nested hooked value = %d, want 11", got.n)
+	}
+
+	// Verify map value and interface round-trip correctness.
+	origMap := map[int]readOnlyStringVal{
+		1: {a: "alpha", b: "beta"},
+		2: {a: "", b: "gamma"},
+	}
+	var gotMap map[int]readOnlyStringVal
+	graphRoundTrip(t, &origMap, &gotMap)
+	if len(gotMap) != len(origMap) || gotMap[1] != origMap[1] || gotMap[2] != origMap[2] {
+		t.Fatalf("map roundtrip = %#v, want %#v", gotMap, origMap)
+	}
+
+	origSlice := [2]any{
+		readOnlyStringVal{a: "alpha", b: "beta"},
+		readOnlyStringVal{a: "", b: "gamma"},
+	}
+	var gotSlice [2]any
+	graphRoundTrip(t, &origSlice, &gotSlice)
+	if gotSlice != origSlice {
+		t.Fatalf("interface roundtrip = %#v, want %#v", gotSlice, origSlice)
+	}
+}

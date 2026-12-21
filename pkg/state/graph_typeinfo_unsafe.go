@@ -63,6 +63,7 @@ type typeInfo struct {
 	methodItab   unsafe.Pointer // itab of StructType or binaryObject for *typ
 	name         string
 	registered   bool
+	readOnlySave bool // for structs and struct arrays, saving does not modify or alias the value
 	sliceType    atomic.Pointer[reflect.Type]
 	// hintBytes and hintTargets record the size of the last graph with this root type.
 	hintBytes, hintTargets atomic.Int32
@@ -275,6 +276,7 @@ func (b *typeInfoBuilder) get(t reflect.Type) *typeInfo {
 		ti.length = uintptr(t.Len())
 		ti.pod = ti.elem.pod
 		ti.inlineStruct = ti.length > 0 && ti.elem.inlineStruct
+		ti.readOnlySave = ti.elem.readOnlySave
 		ti.needsExact = ti.elem.needsExact
 		ti.partial = ti.elem.partial
 	case reflect.Map:
@@ -302,16 +304,21 @@ func (b *typeInfoBuilder) get(t reflect.Type) *typeInfo {
 				// the fields, which are all plain data.
 				ti.pod = true
 				ti.inlineStruct = false
+				ti.readOnlySave = true
+			} else if !ti.hooks && b.readOnlyFields(t) {
+				ti.readOnlySave = true
 			}
 		case binaryTypes[t] != "":
 			ti.structKind = structBinary
 			bo := reflect.Zero(pt).Interface().(binaryObject)
 			ti.methodItab = (*iface)(unsafe.Pointer(&bo)).tab
+			ti.readOnlySave = true
 		case t.NumField() == 0 || isType:
 			// Unregistered empty structs, and structs that implement only
 			// Type, have no saved state.
 			ti.structKind = structEmpty
 			ti.pod = t.Size() == 0 && b.plainFields(t)
+			ti.readOnlySave = true
 		}
 		ti.partial = !ti.pod
 	case reflect.Bool, reflect.String:
@@ -353,12 +360,16 @@ func (b *typeInfoBuilder) plainFields(t reflect.Type) bool {
 			off += f.Type.Size()
 			continue
 		}
-		switch f.Type.Kind() {
+		ft := f.Type
+		for ft.Kind() == reflect.Array {
+			ft = ft.Elem()
+		}
+		switch ft.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 			reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
-		case reflect.Array, reflect.Struct:
-			if !b.get(f.Type).pod {
+		case reflect.Struct:
+			if !b.get(ft).pod {
 				return false
 			}
 		default:
@@ -367,6 +378,47 @@ func (b *typeInfoBuilder) plainFields(t reflect.Type) bool {
 		off += f.Type.Size()
 	}
 	return off == t.Size()
+}
+
+// readOnlyFields returns true if a RegisterNoHooks struct's generated StateSave
+// only reads its fields. It rejects an untagged anonymous struct field that
+// promotes StructType, and otherwise checks that field's fields.
+//
+// +checklocks:typeInfosMu
+func (b *typeInfoBuilder) readOnlyFields(t reflect.Type) bool {
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if f.Name == "_" {
+			continue
+		}
+		tag := f.Tag.Get("state")
+		switch tag {
+		case "manual", "nosave", "ignore", "zerovalue":
+			continue
+		case "", "wait":
+		default:
+			return false
+		}
+		if f.Type.Kind() == reflect.Struct && f.Type.Name() == "" && tag == "" {
+			if reflect.PointerTo(f.Type).Implements(reflect.TypeFor[StructType]()) {
+				return false
+			}
+			if !b.readOnlyFields(f.Type) {
+				return false
+			}
+			continue
+		}
+		ft := f.Type
+		for ft.Kind() == reflect.Array {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			if !b.get(ft).readOnlySave {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // slotType returns the type of the field in the given slot of st, given the
