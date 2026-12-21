@@ -1425,6 +1425,8 @@ func TestGraphDecodeStateReleaseClearsUsedEntries(t *testing.T) {
 		}[0:1:2],
 	}
 	ds.targets = append(ds.targets, reflect.ValueOf(&targetVal).UnsafePointer(), reflect.ValueOf(&targetVal).UnsafePointer())[:1:2]
+	entry := ds.valueScratchSlot(ti)
+	*entry = valueScratchEntry{ti: ti, p: reflect.ValueOf(&targetVal).UnsafePointer()}
 
 	typesBacking := ds.types[:2]
 	typeNamesBacking := ds.typeNames[:2]
@@ -1463,5 +1465,167 @@ func TestGraphDecodeStateReleaseClearsUsedEntries(t *testing.T) {
 	}
 	if targetsBacking[1] == nil {
 		t.Errorf("targets[1] (beyond len) was cleared")
+	}
+	if *entry != (valueScratchEntry{}) {
+		t.Errorf("valueScratch slot = %+v, want zero", *entry)
+	}
+}
+
+type valueScratchPartialVal struct {
+	saved   int
+	unsaved int `state:"nosave"`
+}
+
+func (v *valueScratchPartialVal) StateTypeName() string { return "state.valueScratchPartialVal" }
+func (v *valueScratchPartialVal) StateFields() []string { return []string{"saved"} }
+func (v *valueScratchPartialVal) StateSave(s Sink)      { s.SaveInt(0, &v.saved) }
+func (v *valueScratchPartialVal) StateLoad(_ context.Context, s Source) {
+	s.LoadInt(0, &v.saved)
+}
+
+type valueScratchPartialHolder struct {
+	val valueScratchPartialVal
+}
+
+func (h *valueScratchPartialHolder) StateTypeName() string { return "state.valueScratchPartialHolder" }
+func (h *valueScratchPartialHolder) StateFields() []string { return []string{"val"} }
+func (h *valueScratchPartialHolder) StateSave(s Sink)      { s.SaveValue(0, h.val) }
+func (h *valueScratchPartialHolder) StateLoad(_ context.Context, s Source) {
+	s.LoadValueTo(0, (*valueScratchPartialVal)(nil), h)
+}
+func (h *valueScratchPartialHolder) StateLoadValue(_ context.Context, slot int, value any) {
+	if slot == 0 {
+		h.val = value.(valueScratchPartialVal)
+	}
+}
+
+type valueScratchArrayHolder struct {
+	val [2]any
+}
+
+func (h *valueScratchArrayHolder) StateTypeName() string { return "state.valueScratchArrayHolder" }
+func (h *valueScratchArrayHolder) StateFields() []string { return []string{"val"} }
+func (h *valueScratchArrayHolder) StateSave(s Sink)      { s.SaveValue(0, h.val) }
+func (h *valueScratchArrayHolder) StateLoad(_ context.Context, s Source) {
+	s.LoadValueTo(0, (*[2]any)(nil), h)
+}
+func (h *valueScratchArrayHolder) StateLoadValue(_ context.Context, slot int, value any) {
+	if slot == 0 {
+		h.val = value.([2]any)
+	}
+}
+
+type valueScratchInner struct {
+	inner valueScratchArrayHolder
+}
+
+func (v *valueScratchInner) StateTypeName() string { return "state.valueScratchInner" }
+func (v *valueScratchInner) StateFields() []string { return []string{"inner"} }
+func (v *valueScratchInner) StateSave(s Sink)      { s.Save(0, &v.inner) }
+func (v *valueScratchInner) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &v.inner)
+}
+
+type valueScratchArrayPair struct {
+	warm   valueScratchArrayHolder
+	nested valueScratchArrayHolder
+}
+
+func (p *valueScratchArrayPair) StateTypeName() string { return "state.valueScratchArrayPair" }
+func (p *valueScratchArrayPair) StateFields() []string { return []string{"warm", "nested"} }
+func (p *valueScratchArrayPair) StateSave(s Sink) {
+	s.Save(0, &p.warm)
+	s.Save(1, &p.nested)
+}
+func (p *valueScratchArrayPair) StateLoad(_ context.Context, s Source) {
+	s.Load(0, &p.warm)
+	s.Load(1, &p.nested)
+}
+
+var registerValueScratchTypes = sync.OnceFunc(func() {
+	RegisterNoHooks((*valueScratchPartialVal)(nil))
+	Register((*valueScratchPartialHolder)(nil))
+	Register((*valueScratchArrayHolder)(nil))
+	Register((*valueScratchInner)(nil))
+	Register((*valueScratchArrayPair)(nil))
+	fingerprint.Store(0)
+})
+
+func TestValueScratchReuseAndReentrancy(t *testing.T) {
+	registerValueScratchTypes()
+
+	ti := typeInfoOf(reflect.TypeFor[valueScratchPartialVal]())
+	if ti.hooks || !ti.partial {
+		t.Fatalf("valueScratchPartialVal: hooks=%t partial=%t, want false true", ti.hooks, ti.partial)
+	}
+
+	// Verify reuse, partial zeroing, and slot-collision replacement directly.
+	var enc encBuf
+	enc.varint(42)
+	dirty := &valueScratchPartialVal{saved: 1, unsaved: 999}
+	dirtyPtr := reflect.ValueOf(dirty).UnsafePointer()
+	ds := newGraphDecodeState(t.Context())
+	defer ds.release()
+	ds.in = decBuf{b: enc.b}
+	*ds.valueScratchSlot(ti) = valueScratchEntry{ti: ti, p: dirtyPtr}
+
+	var holder valueScratchPartialHolder
+	ds.loadValue(ti, 0, &holder)
+	if holder.val.saved != 42 || holder.val.unsaved != 0 {
+		t.Fatalf("reused partial value = %+v, want {saved:42 unsaved:0}", holder.val)
+	}
+	if got := *ds.valueScratchSlot(ti); got.ti != ti || got.p != dirtyPtr {
+		t.Fatalf("valueScratch slot = %+v, want reused {ti:%p p:%p}", got, ti, dirtyPtr)
+	}
+
+	// Seed the same slot with another type and verify loadValue allocates fresh
+	// storage rather than reusing the colliding pointer.
+	otherTI := typeInfoOf(reflect.TypeFor[int]())
+	var otherVal int
+	otherPtr := reflect.ValueOf(&otherVal).UnsafePointer()
+	*ds.valueScratchSlot(ti) = valueScratchEntry{ti: otherTI, p: otherPtr}
+	ds.in = decBuf{b: enc.b}
+	holder = valueScratchPartialHolder{}
+	ds.loadValue(ti, 0, &holder)
+	if holder.val.saved != 42 || holder.val.unsaved != 0 {
+		t.Fatalf("colliding value = %+v, want {saved:42 unsaved:0}", holder.val)
+	}
+	if got := *ds.valueScratchSlot(ti); got.ti != ti || got.p == nil || got.p == otherPtr {
+		t.Fatalf("post-collision slot = %+v, want fresh allocation for %p", got, ti)
+	}
+
+	// Verify reentrant loadValue for the same composite type ([2]any where
+	// element 0 is decoded into the outer scratch before element 1 reenters
+	// LoadValueTo on [2]any) does not clobber the outer scratch element 0.
+	var buf bytes.Buffer
+	orig := valueScratchArrayPair{
+		warm: valueScratchArrayHolder{val: [2]any{int(1), int(2)}},
+		nested: valueScratchArrayHolder{val: [2]any{
+			int(10),
+			valueScratchInner{inner: valueScratchArrayHolder{val: [2]any{int(99), int(100)}}},
+		}},
+	}
+	if _, err := saveGraph(t.Context(), &buf, &orig); err != nil {
+		t.Fatalf("saveGraph: %v", err)
+	}
+	r := bytes.NewReader(buf.Bytes())
+	wr := wire.Reader{Reader: r}
+	hdr, err := ReadHeaderMode(&wr)
+	if err != nil {
+		t.Fatalf("ReadHeaderMode: %v", err)
+	}
+	var dst valueScratchArrayPair
+	if _, err := loadGraph(t.Context(), r, &dst, hdr.Length, 0); err != nil {
+		t.Fatalf("loadGraph: %v", err)
+	}
+	if dst.warm.val != ([2]any{int(1), int(2)}) {
+		t.Fatalf("warm.val = %#v, want [2]any{1, 2}", dst.warm.val)
+	}
+	if dst.nested.val[0] != int(10) {
+		t.Fatalf("nested.val[0] = %#v, want 10 (clobbered by reentrant loadValue)", dst.nested.val[0])
+	}
+	inner, ok := dst.nested.val[1].(valueScratchInner)
+	if !ok || inner.inner.val != ([2]any{int(99), int(100)}) {
+		t.Fatalf("nested.val[1] = %#v, want valueScratchInner{[99, 100]}", dst.nested.val[1])
 	}
 }

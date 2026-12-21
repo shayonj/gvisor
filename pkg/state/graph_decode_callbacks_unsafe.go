@@ -144,14 +144,16 @@ type deferredObject struct {
 // loadValue decodes a value of type ti for Source.LoadValueTo, and calls
 // l.StateLoadValue with it once the objects it refers to are complete.
 func (ds *graphDecodeState) loadValue(ti *typeInfo, slot int, l ValueLoader) {
-	p := ds.valueScratch[ti]
+	entry := ds.valueScratchSlot(ti)
+	var p unsafe.Pointer
+	if entry.ti == ti {
+		p = entry.p
+		*entry = valueScratchEntry{}
+	}
 	if p == nil {
 		p = reflect.New(ti.typ).UnsafePointer()
-	} else {
-		delete(ds.valueScratch, ti)
-		if ti.partial {
-			reflect.NewAt(ti.typ, p).Elem().SetZero()
-		}
+	} else if ti.partial {
+		reflect.NewAt(ti.typ, p).Elem().SetZero()
 	}
 	hooks, deferred, refs := ds.hooks, ds.deferred, ds.refs
 	ds.lastRef = -1
@@ -187,10 +189,7 @@ func (ds *graphDecodeState) loadValue(ti *typeInfo, slot int, l ValueLoader) {
 		copied = true
 	}
 	if reusable && copied {
-		if ds.valueScratch == nil {
-			ds.valueScratch = make(map[*typeInfo]unsafe.Pointer)
-		}
-		ds.valueScratch[ti] = p
+		*entry = valueScratchEntry{ti: ti, p: p}
 	}
 }
 
